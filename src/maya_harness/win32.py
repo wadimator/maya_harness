@@ -27,6 +27,8 @@ JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x20
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS = 1
+STARTF_USESTDHANDLES = 0x100
 DUPLICATE_SAME_ACCESS = 0x2
 DESKTOP_READOBJECTS = 0x1
 DESKTOP_ENUMERATE = 0x40
@@ -102,6 +104,19 @@ class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
+class JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_int64),
+        ("TotalKernelTime", ctypes.c_int64),
+        ("ThisPeriodTotalUserTime", ctypes.c_int64),
+        ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
 user32.CreateDesktopW.restype = wintypes.HANDLE
 user32.CreateDesktopW.argtypes = [
     wintypes.LPCWSTR,
@@ -117,6 +132,13 @@ user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
 kernel32.CreateJobObjectW.restype = wintypes.HANDLE
 kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
 kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+kernel32.QueryInformationJobObject.argtypes = [
+    wintypes.HANDLE,
+    ctypes.c_int,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+]
 kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
 kernel32.CreateProcessW.argtypes = [
     wintypes.LPCWSTR,
@@ -154,8 +176,10 @@ kernel32.QueryFullProcessImageNameW.argtypes = [
     wintypes.LPWSTR,
     ctypes.POINTER(wintypes.DWORD),
 ]
+kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
 kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.GetConsoleProcessList.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
 kernel32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
 kernel32.SetStdHandle.restype = wintypes.BOOL
 kernel32.DuplicateHandle.argtypes = [
@@ -212,3 +236,26 @@ def image_name(handle: object) -> str:
     name = ctypes.create_unicode_buffer(size.value)
     checked(kernel32.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)))
     return name.value
+
+
+def job_cpu_time(job: object) -> int:
+    """The CPU time every process of the job has spent so far, the exited ones too, in 100 ns units."""
+    info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+    checked(
+        kernel32.QueryInformationJobObject(
+            job, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS, ctypes.byref(info), ctypes.sizeof(info), None
+        )
+    )
+    return int(info.TotalUserTime + info.TotalKernelTime)
+
+
+def has_console() -> bool:
+    """This process is attached to a console, a hidden one too (`GetConsoleWindow` is NULL there)."""
+    process = wintypes.DWORD()
+    return bool(kernel32.GetConsoleProcessList(ctypes.byref(process), 1))
+
+
+def exit_code(handle: object) -> int:
+    code = wintypes.DWORD()
+    checked(kernel32.GetExitCodeProcess(handle, ctypes.byref(code)))
+    return code.value

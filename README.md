@@ -122,8 +122,9 @@ JSON — заканчивай код `json.dumps(...)`.
 
 ## API для библиотеки
 
-Свой раннер поверх пакета берёт сеанс из `maya_harness.session`, а не собирает его из
-`process` и `transport`:
+Свой раннер поверх пакета берёт сеанс Maya из `maya_harness.session`, а не собирает его из
+`process` и `transport`. Чужую команду без окон на столе пользователя запускает
+`process.run_hidden` — ниже.
 
 ```python
 from pathlib import Path
@@ -162,6 +163,34 @@ with session.start(params, backend="mayapy") as s:  # standalone: the same API
 * `execute(code, timeout)` возвращает `Result`: `success`, `error`, `stdout`, `stderr`,
   `output` — значение последнего выражения текстом; `value()` — оно же, разобранное как JSON
   (не JSON — текст как есть, нет значения — `None`).
+
+`process.run_hidden(argv, visible=False)` запускает команду — например, `mayapy` со скриптом
+проверки — на своём скрытом рабочем столе в job object и ждёт её:
+
+```python
+import subprocess
+import sys
+
+from maya_harness import process
+
+try:
+    code = process.run_hidden([r"C:\Program Files\Autodesk\Maya2025\bin\mayapy.exe", "-u", "check.py"])
+except process.Stalled as error:  # no CPU for process.IDLE_TIMEOUT: a modal dialog, most likely
+    print(f"no CPU for {error.seconds} s, windows: {', '.join(error.windows) or 'none'}")
+    code = 1
+except subprocess.TimeoutExpired:  # process.RUN_LIMIT
+    code = 1
+sys.exit(code)
+```
+
+* Возвращает код выхода команды. Её stdout и stderr — дескрипторы 1 и 2 раннера, в терминале —
+  его консоль; ввод пустой.
+* Зависшую команду узнаёт по CPU, а не по часам: job (с тем, что команда запустила) не тратит
+  CPU `IDLE_TIMEOUT` (30 с) — команда убита, `process.Stalled` с `seconds` и `windows` —
+  заголовками окон самой команды (не запущенных ею процессов), обычно модального диалога.
+  Потолок — `RUN_LIMIT` (30 мин): `subprocess.TimeoutExpired`.
+* При исключении и Ctrl+C команда убита вместе со всем, что запустила.
+* `visible=True` — та же команда на столе пользователя: окна видны, для отладки.
 
 ## Примеры для агента
 

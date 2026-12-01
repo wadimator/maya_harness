@@ -1,8 +1,12 @@
+import ctypes
 import os
 import shutil
 import subprocess
+import sys
 import threading
+import time
 from collections.abc import Callable
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
@@ -200,3 +204,108 @@ def test_modal_dialog_reads_the_main_window_on_a_desktop_of_another_process(
     child.stdin.flush()
     child.stdout.readline()
     assert process.modal_dialog(child.pid) == ["Maya-2025"]
+
+
+# The real interpreter, not the launcher of `.venv`: see the `stub` fixture.
+PYTHON = sys._base_executable  # type: ignore[attr-defined]
+DESKTOP_NAME = """
+import ctypes
+from ctypes import wintypes as w
+user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+user32.GetThreadDesktop.restype = w.HANDLE
+user32.GetUserObjectInformationW.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.c_void_p]
+name = ctypes.create_unicode_buffer(256)
+desktop = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+user32.GetUserObjectInformationW(desktop, 2, name, ctypes.sizeof(name), None)  # UOI_NAME
+print(name.value)
+"""
+BUSY = """
+import time
+end = time.monotonic() + {seconds}
+while time.monotonic() < end:
+    pass
+"""
+
+
+@pytest.mark.parametrize(("visible", "desktop"), [(False, process.DESKTOP_PREFIX), (True, "Default")])
+def test_run_hidden_runs_the_command_on_a_hidden_desktop_unless_visible(
+    capfd: pytest.CaptureFixture[str], visible: bool, desktop: str
+) -> None:
+    assert process.run_hidden([PYTHON, "-c", DESKTOP_NAME], visible) == 0
+    assert capfd.readouterr().out.startswith(desktop)
+
+
+def test_run_hidden_passes_the_output_and_the_exit_code_on(capfd: pytest.CaptureFixture[str]) -> None:
+    code = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"
+    assert process.run_hidden([PYTHON, "-c", code]) == 3
+    captured = capfd.readouterr()
+    assert (captured.out.strip(), captured.err.strip()) == ("out", "err")
+
+
+CONSOLE_RUNNER = """
+import ctypes, msvcrt, os, sys
+from ctypes import wintypes as w
+console = os.open("CONOUT$", os.O_RDWR)  # the hidden console of this runner, as a terminal
+os.dup2(console, 1)
+from maya_harness import process
+code = process.run_hidden([sys.argv[1], "-c", "import os; os.write(1, b'from the child')"])
+kernel32 = ctypes.WinDLL("kernel32")
+kernel32.ReadConsoleOutputCharacterW.argtypes = [w.HANDLE, w.LPWSTR, w.DWORD, w._COORD, ctypes.c_void_p]
+screen = ctypes.create_unicode_buffer(400)
+read = w.DWORD()
+kernel32.ReadConsoleOutputCharacterW(msvcrt.get_osfhandle(console), screen, 400, w._COORD(0, 0), ctypes.byref(read))
+open(sys.argv[2], "w").write(f"{code} {screen.value.strip()}")
+"""
+
+
+def test_run_hidden_writes_to_the_console_of_the_runner(tmp_path: Path) -> None:
+    """A terminal: a process on a console of its own cannot write to the runner's console."""
+    result = tmp_path / "result"
+    runner = [sys.executable, "-c", CONSOLE_RUNNER, PYTHON, str(result)]
+    subprocess.run(runner, creationflags=CREATE_NO_WINDOW, check=True, timeout=60)
+    assert result.read_text() == "0 from the child"
+
+
+def test_run_hidden_kills_a_process_that_spends_no_cpu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A process on a modal dialog spends no CPU: `time.sleep` stands in for one."""
+    monkeypatch.setattr(process, "IDLE_TIMEOUT", 2)
+    pid = tmp_path / "pid"
+    code = f"import os, time; open({str(pid)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    started = time.monotonic()
+    with pytest.raises(process.Stalled) as stalled:
+        process.run_hidden([PYTHON, "-c", code])
+    assert time.monotonic() - started < 10
+    assert stalled.value.seconds == 2
+    assert not process.process_alive(int(pid.read_text()))
+
+
+def test_run_hidden_lets_a_process_that_spends_cpu_finish(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(process, "IDLE_TIMEOUT", 2)
+    assert process.run_hidden([PYTHON, "-c", BUSY.format(seconds=5)]) == 0
+
+
+def test_run_hidden_kills_a_process_that_runs_past_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(process, "RUN_LIMIT", 2)
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        process.run_hidden([PYTHON, "-c", BUSY.format(seconds=60)])
+    assert time.monotonic() - started < 10
+
+
+def test_run_hidden_leaves_no_handles_when_the_command_does_not_start() -> None:
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+
+    def handles() -> int:
+        count = wintypes.DWORD()
+        kernel32.GetProcessHandleCount(kernel32.GetCurrentProcess(), ctypes.byref(count))
+        return count.value
+
+    with pytest.raises(OSError):
+        process.run_hidden(["C:/no/such/command.exe"])
+    before = handles()
+    for _ in range(10):
+        with pytest.raises(OSError):
+            process.run_hidden(["C:/no/such/command.exe"])
+    assert handles() - before < 10
