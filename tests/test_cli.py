@@ -233,6 +233,23 @@ def test_status_shows_the_slots_in_text_only(
         held.release()
 
 
+def test_status_counts_the_extra_slots_of_mayapy(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """6/9: a standalone Maya in an extra slot is one of 9, not «7 of 6»."""
+    from maya_harness import slots
+
+    monkeypatch.setenv(slots.VARIABLE, "6")
+    monkeypatch.setenv(slots.MAYAPY_VARIABLE, "9")
+    monkeypatch.setattr(registry, "running", lambda temp: [])
+    held = slots.take(0, backend="mayapy")
+    try:
+        assert cli.main(["status"]) == cli.OK
+        assert "Maya slots: 1 of 9 taken\n  slot 7: a Maya starting\n" in capsys.readouterr().out
+    finally:
+        held.release()
+
+
 @pytest.mark.parametrize("value", ["-5", "nan"])
 @pytest.mark.parametrize("command", [["start"], ["run", "check_fps"]])
 def test_a_slot_wait_below_0_is_refused(capsys: pytest.CaptureFixture[str], command: list[str], value: str) -> None:

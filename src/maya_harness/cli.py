@@ -322,7 +322,7 @@ def status(args: argparse.Namespace) -> int:
             f"age {row['age'] // 60} min, ttl {row['ttl']} min  {row['project_root']}  {activity(row)}"
         )
     taken = slots.holders()
-    print(f"Maya slots: {len(taken)} of {slots.count()} taken")
+    print(f"Maya slots: {len(taken)} of {slots.capacity()} taken")
     for holder in taken:
         print(f"  {holder.line(now)}")
     return OK

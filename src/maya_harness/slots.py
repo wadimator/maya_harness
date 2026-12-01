@@ -12,6 +12,12 @@
   closes its handle, though Maya holds a copy. Not an inherited handle (`HANDLE_LIST`): every
   process Maya starts with inheritance would hold the slot past Maya. Not a take by Maya itself
   in `userSetup.py`: that needs a reservation for the start, `O_EXCL` and a timeout.
+* A GUI Maya takes one of slots `1..count("gui")` (`MAYA_HARNESS_SLOTS`). A standalone Maya
+  (`mayapy`) takes one of `1..count("mayapy")` (`MAYA_HARNESS_MAYAPY_SLOTS`, the GUI number when
+  unset), the slots above the GUI ones first: with 6 and 9 at most 6 GUI Mayas and 9 Mayas in
+  all run at once, and a standalone Maya leaves the GUI ones free while it can. The files are the
+  same for both: two sets of slots would let the two limits add up. Every harness on a machine
+  must see the same numbers; an older one knows only the GUI slots.
 * `slot-<n>.holder` is JSON only to show who holds a slot; it is read only while the slot is
   taken: a free slot may keep the one of a dead Maya. A holder whose Maya is not alive is still
   starting: the slot is taken, its `.holder` not yet written.
@@ -34,14 +40,19 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from . import call, process, win32
 
 DIR = Path(tempfile.gettempdir()) / "maya_harness" / "slots"
 VARIABLE = "MAYA_HARNESS_SLOTS"
+MAYAPY_VARIABLE = "MAYA_HARNESS_MAYAPY_SLOTS"
 DEFAULT_COUNT = 6  # on 8 cores / 16 threads 6 Mayas run `all` in 494 s, 3 in 791 s, 8 in 475 s
 POLL = 0.5  # seconds between the tries of a harness that waits for a slot
 REMINDER = 60  # seconds between the lines of a harness that still waits
+
+
+Backend = Literal["gui", "mayapy"]  # the GUI Maya, or the standalone one of `mayapy.exe`
 
 
 class NoSlot(Exception):
@@ -85,13 +96,36 @@ class Slot:
         holder_file(self.path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
-def count() -> int:
-    value = os.environ.get(VARIABLE, "")
-    if not value:
-        return DEFAULT_COUNT
+def _number(name: str, value: str) -> int:
     if not value.isdigit() or int(value) < 1:
-        raise NoSlot(f"{VARIABLE}={value!r}: the number of Mayas at once is a whole number, 1 or more")
+        raise NoSlot(f"{name}={value!r}: the number of Mayas at once is a whole number, 1 or more")
     return int(value)
+
+
+def variable(backend: Backend = "gui") -> str:
+    """The variable that sets the number of slots of `backend`."""
+    return MAYAPY_VARIABLE if backend == "mayapy" and os.environ.get(MAYAPY_VARIABLE) else VARIABLE
+
+
+def count(backend: Backend = "gui") -> int:
+    """How many Mayas of `backend` may run at once: see the module docstring."""
+    name = variable(backend)
+    value = os.environ.get(name, "")
+    return _number(name, value) if value else DEFAULT_COUNT
+
+
+def capacity() -> int:
+    """How many slots there are for both backends."""
+    return max(count("gui"), count("mayapy"))
+
+
+def numbers(backend: Backend = "gui") -> list[int]:
+    """The slots `backend` may take, in the order it tries them: see the module docstring."""
+    base = count("gui")
+    if backend == "gui":
+        return list(range(1, base + 1))
+    limit = count("mayapy")
+    return [*range(base + 1, limit + 1), *range(1, min(base, limit) + 1)]
 
 
 def slot_file(number: int, directory: Path | None = None) -> Path:
@@ -115,10 +149,10 @@ def open_slot(path: Path) -> int | None:
     return int(handle)
 
 
-def try_take(directory: Path | None = None) -> Slot | None:
-    """The first free slot, taken; None when every slot is taken."""
+def try_take(directory: Path | None = None, backend: Backend = "gui") -> Slot | None:
+    """The first free slot of `backend`, taken; None when every one is taken."""
     (directory or DIR).mkdir(parents=True, exist_ok=True)
-    for number in range(1, count() + 1):
+    for number in numbers(backend):
         path = slot_file(number, directory)
         handle = open_slot(path)
         if handle is not None:
@@ -154,9 +188,9 @@ class Holder:
 
 
 def holders(directory: Path | None = None) -> list[Holder]:
-    """The taken slots and who holds them."""
+    """The taken slots of both backends and who holds them."""
     found = []
-    for number in range(1, count() + 1):
+    for number in range(1, capacity() + 1):
         path = slot_file(number, directory)
         if not path.exists():  # never taken
             continue
@@ -199,24 +233,31 @@ def say(text: str) -> None:
     sys.stderr.flush()
 
 
-def take(wait: float | None, directory: Path | None = None, unneeded: Callable[[], bool] | None = None) -> Slot:
-    """Takes a free slot, waiting for one up to `wait` seconds, without a limit for None, and
-    saying whom it waits for; NoSlot when none came free. `unneeded` is asked after every miss:
-    True ends the wait with NoSlot."""
+def take(
+    wait: float | None,
+    directory: Path | None = None,
+    unneeded: Callable[[], bool] | None = None,
+    backend: Backend = "gui",
+) -> Slot:
+    """Takes a free slot of `backend`, waiting for one up to `wait` seconds, without a limit for
+    None, and saying whom it waits for; NoSlot when none came free. `unneeded` is asked after
+    every miss: True ends the wait with NoSlot."""
     began = clock()
     deadline = None if wait is None else began + wait
     misses = 0
     shown: tuple[tuple[int, int, int], ...] | None = None
     reminded = began
     while True:
-        slot = try_take(directory)
+        slot = try_take(directory, backend)
         if slot is not None:
             if shown is not None:
                 say(f"got Maya slot {slot.number} after {(clock() - began) / 60:.1f} min")
             return slot
         now = clock()
         if deadline is not None and now >= deadline:
-            raise NoSlot(f"all {count()} Maya slots stayed taken for {wait:g} s; {VARIABLE} sets their number")
+            raise NoSlot(
+                f"all {count(backend)} Maya slots stayed taken for {wait:g} s; {variable(backend)} sets their number"
+            )
         if unneeded is not None and unneeded():
             raise NoSlot("a Maya slot is no longer needed")
         misses += 1
@@ -225,7 +266,7 @@ def take(wait: float | None, directory: Path | None = None, unneeded: Callable[[
             key = tuple((holder.number, holder.pid, holder.created) for holder in taken)
             if key != shown:
                 wall = time.time()
-                lines = [f"all {count()} Maya slots are taken, waiting for one:"]
+                lines = [f"all {count(backend)} Maya slots are taken, waiting for one:"]
                 lines += [f"  {holder.line(wall)}" for holder in taken]
                 say("\n".join(lines))
                 shown, reminded = key, now

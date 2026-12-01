@@ -33,6 +33,7 @@ def own_slots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     directory = tmp_path / "slots"
     monkeypatch.setattr(slots, "DIR", directory)
     monkeypatch.delenv(slots.VARIABLE, raising=False)
+    monkeypatch.delenv(slots.MAYAPY_VARIABLE, raising=False)
     return directory
 
 
