@@ -5,8 +5,11 @@
 
 ## Сначала
 
-`maya-harness doctor` — Maya, `.mod`, пути в нём, версия модуля dcc-mcp. С
-`MAYA_HARNESS_DCC_MCP_PATCH`, указывающей на клон DCC_MCP, — ещё и наложен ли его патч.
+`maya-harness doctor` — Maya, `mayapy.exe`, `.mod`, пути в нём, версия модуля dcc-mcp и есть
+ли в нём `dcc_mcp_maya.headless` для standalone-Maya. С `MAYA_HARNESS_DCC_MCP_PATCH`,
+указывающей на клон DCC_MCP, — ещё и наложен ли его патч. `doctor --types` по очереди поднимает GUI- и
+standalone-Maya проекта и печатает типы узлов, которых нет в standalone (`INFO`: часть типов
+регистрирует только GUI).
 
 ## Грабли
 
@@ -39,6 +42,12 @@
   написано в stderr и в `status`. Освободить — `maya-harness stop <url>`; не ждать дольше — `--slot-wait СЕК`.
 * **Новые пути из `[tool.maya_harness]` не видны** — `sys_path` и `plugins` применяются при
   `start`. Перезапусти Maya.
+* **Сценарий проходит в GUI-Maya и падает в mayapy** — плагин, который GUI грузит сам, не указан
+  в `plugins` (`doctor --types` покажет недостающие типы узлов), или сценарию нужен GUI: окна,
+  `scriptJob`, процедуры MEL из GUI. Такой сценарий — с `gui = true` ([scenarios.md](scenarios.md)).
+* **Окно отчёта об ошибке Maya и дамп после выхода mayapy** — процесс вышел через `os._exit`:
+  Maya падает при выгрузке библиотек. Код в standalone-Maya не завершает процесс сам; закрыть —
+  `stop`.
 
 ## Где смотреть
 
@@ -56,6 +65,12 @@
   Каталог Maya, убитой `stop`, `stop` удаляет сразу; если `stop` сказал `still running`,
   каталог остаётся. Каталог Maya, закрытой иначе (таймер простоя, падение), удаляет следующий
   `start`.
+* **Каталог standalone-сеанса** — `%TEMP%\maya_harness\standalone-sessions\...`, то же
+  содержимое без `userSetup.py`; `temp\` — её `TEMP`, туда же падают дамп и сцена `[Recovered]`.
+  `work\startup.txt` — докуда дошёл `inmaya.standalone`, трейсбек — если не загрузился плагин.
+* **Лог standalone-Maya** — `%TEMP%\maya_harness\logs\<каталог сеанса>.log`: весь вывод Python,
+  Maya, MEL и плагинов. Лежит вне каталога сеанса и переживает его удаление; путь — в ошибке
+  `start` и в провале прогона.
 * **Лог dcc-mcp** — `%LOCALAPPDATA%\dcc-mcp\log\dcc-mcp-maya.<pid>.<дата>.log`. Если Maya не
   поднялась, `start` печатает пути к её логам.
 * **«Maya exited before its dcc-mcp server started» или таймаут старта** — статус
