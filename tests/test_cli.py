@@ -532,3 +532,109 @@ def test_run_takes_the_backend_of_the_flag_then_of_the_project(
     monkeypatch.setattr(pool, "run_in_pool", run_in_pool)
     assert cli.main(["run", "all", "--jobs", "9", *argv]) == cli.FAILED  # no outcomes: «not run»
     assert asked == [chosen]
+
+
+def installed_maya(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, mayapy: bool = True, headless: bool = True
+) -> None:
+    """A Maya 2025 and a dcc-mcp module for `doctor`; without `mayapy.exe` or `headless.py` if asked."""
+    bin_dir, module = tmp_path / "Maya2025" / "bin", tmp_path / "dcc-mcp"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "maya.exe").touch()
+    if mayapy:
+        (bin_dir / "mayapy.exe").touch()
+    (module / "python" / "dcc_mcp_maya").mkdir(parents=True)
+    if headless:
+        (module / "python" / "dcc_mcp_maya" / "headless.py").touch()
+    mod = tmp_path / "dcc_mcp_maya.mod"
+    mod.write_text(f"+ MAYAVERSION:2025 PLATFORM:win64 dcc_mcp_maya 0.9.43 {module}\nPYTHONPATH+:=python\n", "utf-8")
+    monkeypatch.delenv("MAYAPY_EXE", raising=False)
+    monkeypatch.setenv("MAYA_LOCATION", str(tmp_path / "Maya2025"))
+    monkeypatch.setenv(session.MODULE_VARIABLE, str(mod))
+    monkeypatch.delenv(cli.PATCH_VARIABLE, raising=False)
+
+
+@pytest.mark.parametrize(
+    ("missing", "failed"), [("", None), ("mayapy", "FAIL  mayapy"), ("headless", "FAIL  dcc-mcp headless")]
+)
+def test_doctor_checks_mayapy_and_dcc_mcp_headless(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    missing: str,
+    failed: str | None,
+) -> None:
+    installed_maya(tmp_path, monkeypatch, mayapy=missing != "mayapy", headless=missing != "headless")
+    assert cli.main(["doctor"]) == (cli.FAILED if failed else cli.OK)
+    out = capsys.readouterr().out
+    if failed:
+        assert failed in out
+    else:
+        assert "OK    mayapy" in out and "OK    dcc-mcp headless" in out
+    # One column of details: past the label, the name and its padding, then one space.
+    start = 6 + cli.CHECK_WIDTH + 1
+    assert all(line[start - 1] == " " != line[start] for line in out.splitlines()), out
+
+
+class TypesMaya:
+    """A Maya of `doctor --types`: it holds a real slot of its backend until it is closed."""
+
+    def __init__(self, backend: str, events: list[str], types: list[str], fail: str) -> None:
+        from maya_harness import slots
+
+        if backend == fail:
+            raise session.StartError(f"no {backend} Maya")
+        self.slot = slots.take(None, backend=backend)  # type: ignore[arg-type]
+        self.backend, self.events, self.types = backend, events, types
+        events.append(f"start {backend}")
+
+    def __enter__(self) -> "TypesMaya":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.slot.release()
+        self.events.append(f"close {self.backend}")
+
+    def wait(self) -> None:
+        pass
+
+    def execute(self, code: str, timeout: float) -> transport.Result:
+        assert code == cli.TYPES_CODE
+        return transport.Result(True, output=json.dumps(self.types))
+
+
+@pytest.mark.parametrize("fail", ["", "gui", "mayapy"])
+def test_doctor_types_runs_one_maya_at_a_time_and_closes_both(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], fail: str
+) -> None:
+    """One slot for each backend, no --slot-wait: a GUI Maya held past the start of mayapy would hang."""
+    import threading
+
+    from maya_harness import slots
+
+    installed_maya(tmp_path, monkeypatch)
+    monkeypatch.chdir(project_root(tmp_path / "plugin"))
+    monkeypatch.setenv(slots.VARIABLE, "1")
+    monkeypatch.setenv(slots.MAYAPY_VARIABLE, "1")
+    events: list[str] = []
+    types = {"gui": ["transform", "mesh", "nodeGraphEditorInfo"], "mayapy": ["transform", "mesh"]}
+
+    def start(params: session.SessionParams, *, backend: str = "gui", **_: object) -> TypesMaya:
+        return TypesMaya(backend, events, types[backend], fail)
+
+    monkeypatch.setattr(session, "start", start)
+    code: list[int] = []
+    runner = threading.Thread(target=lambda: code.append(cli.main(["doctor", "--types"])), daemon=True)
+    runner.start()
+    runner.join(5)
+    assert not runner.is_alive(), f"doctor --types hung: {events}"
+    out = capsys.readouterr().out
+    if fail:
+        assert code == [cli.FAILED] and f"FAIL  node types       no {fail} Maya" in out
+    else:
+        assert code == [cli.OK]
+        assert "INFO  node types       3 in the GUI Maya, 2 in mayapy; not in mayapy: nodeGraphEditorInfo" in out
+    assert events == {"": ["start gui", "close gui", "start mayapy", "close mayapy"], "gui": []}.get(
+        fail, ["start gui", "close gui"]
+    )
+    assert slots.holders() == []

@@ -34,6 +34,8 @@ MAX_CALL_TIMEOUT = 86400  # a day: a longer wait is a typo, and past 2147483 s t
 HEARTBEAT = 30  # seconds between the signs of life of an `exec` that waits for Maya
 DEFAULT_TTL = 60  # minutes
 PATCH_VARIABLE = "MAYA_HARNESS_DCC_MCP_PATCH"
+CHECK_WIDTH = 16  # the column of the check names of `doctor`: the longest is "dcc-mcp headless"
+TYPES_CODE = "import json\nimport maya.cmds\njson.dumps(maya.cmds.allNodeTypes())"
 
 OK, FAILED, NOT_RUN = 0, 1, 2
 
@@ -135,7 +137,12 @@ def parser() -> argparse.ArgumentParser:
     checks.add_argument("--slot-wait", **SLOT_WAIT)
     checks.add_argument("--json", action="store_true", help="the summary as one JSON line; the reports go to stderr")
 
-    commands.add_parser("doctor", help="check Maya, the dcc-mcp module and its patch")
+    doctor = commands.add_parser("doctor", help="check Maya, the dcc-mcp module and its patch")
+    doctor.add_argument(
+        "--types",
+        action="store_true",
+        help="start a GUI Maya, then a standalone one, of this project and list the node types mayapy has not",
+    )
     return main
 
 
@@ -375,10 +382,36 @@ def patch_applied(module_dir: Path, patch: Path) -> bool:
     return subprocess.run(command, cwd=module_dir, env=env, capture_output=True, check=False).returncode == 0
 
 
+def node_types(project: config.Config, backend: session.Backend) -> set[str]:
+    """The node types of a Maya of `project` with its plugins; the Maya is closed before the return."""
+    with session.start(project.params(), temp=temp_dir(), backend=backend) as started:
+        started.wait()
+        result = started.execute(TYPES_CODE, CALL_TIMEOUT)
+    if not result.success:
+        raise transport.TransportError(f"no node types from the {backend} Maya: {result.error}")
+    return set(result.value())
+
+
+def compare_types() -> tuple[bool, str]:
+    """The node types the standalone Maya of this project has not, against the GUI one. One Maya
+    at a time: the GUI one is closed before the standalone one starts, so one slot is enough. Some
+    types only the GUI registers: the difference is information, not a failure."""
+    project = config.load(Path.cwd())
+    try:
+        gui = node_types(project, "gui")
+        mayapy = node_types(project, "mayapy")
+    except (session.StartError, transport.TransportError, TimeoutError, OSError) as error:
+        return False, str(error)
+    missing = sorted(gui - mayapy)
+    return True, f"{len(gui)} in the GUI Maya, {len(mayapy)} in mayapy; not in mayapy: {', '.join(missing) or 'none'}"
+
+
 def doctor(args: argparse.Namespace) -> int:
     checks: list[tuple[bool | None, str, str]] = []
     maya_exe = session.maya_exe(os.environ)
     checks.append((maya_exe.is_file(), "maya", str(maya_exe)))
+    mayapy_exe = session.mayapy_exe(os.environ)
+    checks.append((mayapy_exe.is_file(), "mayapy", str(mayapy_exe)))
     module_file = session.module_file(os.environ)
     module: session.Module | None = None
     if not module_file.is_file():
@@ -392,6 +425,11 @@ def doctor(args: argparse.Namespace) -> int:
         checks.append((True, "dcc-mcp .mod", f"{module_file}, {module.name} {module.version}"))
         for path in (module.directory, *module.paths):
             checks.append((path.is_dir(), "module path", str(path)))
+        # Only that the file is there: whether it serves (it needs dcc-mcp-core 0.19.64 or newer) only a start tells.
+        headless = [path / "dcc_mcp_maya" / "headless.py" for path in module.paths]
+        found = [path for path in headless if path.is_file()]
+        detail = str(found[0]) if found else f"no dcc_mcp_maya/headless.py in {', '.join(map(str, module.paths))}"
+        checks.append((bool(found), "dcc-mcp headless", detail))
         clone = os.environ.get(PATCH_VARIABLE)
         patches = sorted((Path(clone) / "patches").glob("*.diff")) if clone else []
         if not clone:
@@ -403,5 +441,9 @@ def doctor(args: argparse.Namespace) -> int:
             checks.append((applied, "dcc-mcp patch", f"{patch.name} {'applied' if applied else 'NOT applied'}"))
     for passed, name, detail in checks:
         label = "SKIP" if passed is None else "OK" if passed else "FAIL"
-        print(f"{label:<5} {name:<14} {detail}")
+        print(f"{label:<5} {name:<{CHECK_WIDTH}} {detail}", flush=True)
+    if args.types:
+        compared, detail = compare_types()
+        print(f"{'INFO' if compared else 'FAIL':<5} {'node types':<{CHECK_WIDTH}} {detail}")
+        checks.append((compared, "node types", detail))
     return OK if all(passed is not False for passed, _, _ in checks) else FAILED
