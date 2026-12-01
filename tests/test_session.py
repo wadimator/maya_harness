@@ -1,6 +1,8 @@
 import dataclasses
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -160,7 +162,9 @@ def test_read_module_refuses_a_broken_first_line(tmp_path: Path) -> None:
 class FakeMaya:
     """`process.MayaProcess` without a Maya."""
 
-    def __init__(self, exe: Path, env: dict[str, str], visible: bool = False, number: int = 1) -> None:
+    def __init__(self, command: list[str], env: dict[str, str], visible: bool = False, number: int = 1) -> None:
+        self.command = command
+        self.env = env
         self.pid = 4242
         self.created = 7
         self.handle = 0
@@ -388,3 +392,143 @@ def test_start_names_the_holder_of_its_slot(installed: Path) -> None:
     assert sorted(holder) == ["command", "created", "pid", "project", "time", "url", "work"]
     assert holder["pid"] == 4242 and holder["created"] == 7 and holder["command"] == "start"
     assert (holder["project"], holder["url"], holder["work"]) == (PROJECT, started.url, str(started.work))
+
+
+STANDALONE = SessionParams(PROJECT, Path("C:/project"))
+
+
+def test_environment_of_mayapy_has_its_own_temp_and_log() -> None:
+    root = Path("C:/t/maya_harness/standalone-sessions/maya_harness_p_1_x")
+    env = session.environment(BASE, root, PARAMS, 1, backend="mayapy")
+    assert env["TEMP"] == env["TMP"] == str(root / "temp")
+    assert env[inmaya.LOG] == str(Path("C:/t/maya_harness/logs/maya_harness_p_1_x.log"))
+    gui = session.environment(dict(BASE, TEMP=r"C:\user\temp"), root, PARAMS, 1)
+    assert gui["TEMP"] == r"C:\user\temp" and inmaya.LOG not in gui
+
+
+def test_prepare_of_mayapy_has_no_user_setup_and_copies_win32(tmp_path: Path) -> None:
+    module = tmp_path / "dcc_mcp_maya.mod"
+    module.write_text("+ MAYAVERSION:2025 PLATFORM:win64 dcc_mcp_maya 0.9.43 C:/m\n", encoding="utf-8")
+    root = tmp_path / "temp" / registry.MAYAPY_SESSIONS / "maya_harness_p_1_x"
+    env = session.prepare(root, SessionParams(PROJECT, tmp_path), module, {}, 1, backend="mayapy")
+    copy = root / "pylib" / "maya_harness"
+    assert sorted(path.name for path in copy.iterdir()) == ["__init__.py", "inmaya.py", "win32.py"]
+    assert not (root / "app" / "2025" / "scripts").exists()
+    assert (root / "temp").is_dir() and Path(env[inmaya.LOG]).parent.is_dir()
+
+
+def test_standalone_runs_on_the_copies_of_the_package_alone(tmp_path: Path) -> None:
+    """No sources of the harness and no installed package in Maya: a Python without them, with
+    `pylib` on its path, runs `STANDALONE`; here it stops at `import maya`, as a broken Maya would."""
+    module = tmp_path / "dcc_mcp_maya.mod"
+    module.write_text("+ MAYAVERSION:2025 PLATFORM:win64 dcc_mcp_maya 0.9.43 C:/m\n", encoding="utf-8")
+    root = tmp_path / "temp" / registry.MAYAPY_SESSIONS / "maya_harness_p_1_x"
+    env = session.prepare(root, SessionParams(PROJECT, tmp_path), module, {}, 1, backend="mayapy")
+    env["SystemRoot"] = os.environ["SystemRoot"]
+    loaded = "import sys; print(sorted(name for name in sys.modules if name.startswith('maya_harness')))\n"
+    python = sys._base_executable  # type: ignore[attr-defined]  # not the .venv, where the package is
+    done = subprocess.run(
+        [python, "-s", "-c", session.STANDALONE + loaded], env=env, capture_output=True, text=True, check=False
+    )
+    assert done.returncode == 1 and done.stdout == ""
+    status = (root / "work" / inmaya.STARTUP).read_text(encoding="utf-8")
+    assert status.startswith("Traceback") and "No module named 'maya'" in status
+    log = Path(env[inmaya.LOG]).read_text(encoding="utf-8")
+    assert "No module named 'maya'" in log  # the output went to the log before Maya started
+    imported = subprocess.run([python, "-s", "-c", loaded], env=env, capture_output=True, text=True, check=True)
+    assert imported.stdout.strip() == "[]"
+    found = subprocess.run(
+        [python, "-s", "-c", "from maya_harness import inmaya, win32; print(inmaya.__file__, win32.__file__)"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert all(Path(path).parent == root / "pylib" / "maya_harness" for path in found.stdout.split())
+
+
+@pytest.mark.parametrize(
+    ("environ", "expected"),
+    [
+        ({"MAYAPY_EXE": r"D:\Maya\bin\mayapy.exe", "MAYA_LOCATION": r"E:\Maya"}, Path(r"D:\Maya\bin\mayapy.exe")),
+        ({"MAYA_LOCATION": r"E:\Maya"}, Path(r"E:\Maya\bin\mayapy.exe")),
+        ({}, session.DEFAULT_MAYA / "bin" / "mayapy.exe"),
+    ],
+)
+def test_mayapy_exe(environ: dict[str, str], expected: Path) -> None:
+    assert session.mayapy_exe(environ) == expected
+
+
+def test_start_of_mayapy_runs_standalone_in_a_directory_of_its_own(installed: Path) -> None:
+    """The Python API, without the scenarios of a project: `SessionParams` and the backend."""
+    with session.start(STANDALONE, temp=installed, backend="mayapy") as started:
+        assert isinstance(started.maya, FakeMaya)
+        assert started.maya.command == [str(installed.parent / "mayapy.exe"), "-c", session.STANDALONE]
+        assert started.root.parent == installed / registry.MAYAPY_SESSIONS
+        assert started.backend == "mayapy" and started.log == session.log_file(started.root)
+        assert not (started.root / "app" / "2025" / "scripts" / "userSetup.py").exists()
+    assert not started.root.exists()
+
+
+def test_start_of_mayapy_without_mayapy_refuses(installed: Path) -> None:
+    (installed.parent / "mayapy.exe").unlink()
+    with pytest.raises(session.StartError, match="no mayapy at .*set MAYAPY_EXE or MAYA_LOCATION"):
+        session.start(STANDALONE, temp=installed, backend="mayapy")
+
+
+def test_release_of_mayapy_writes_its_backend(installed: Path) -> None:
+    with session.start(STANDALONE, temp=installed, backend="mayapy") as started:
+        started.release()
+    state = registry.read_state(started.root)
+    assert state is not None and state.backend == "mayapy"
+    assert [found.root for found in registry.running(installed, maya=lambda pid, created: True)] == [started.root]
+
+
+def test_sessions_of_two_roots_of_one_project_are_apart(installed: Path) -> None:
+    """A clone, its worktree and a scratch copy: one project name, their own paths and sessions."""
+    clone = SessionParams(PROJECT, Path("C:/clone"), (Path("C:/clone/src"),), ("fbxmaya",), (Path("C:/clone/p"),))
+    worktree = SessionParams(PROJECT, Path("C:/wt"), (Path("C:/wt/src"),), ("fbxmaya",), (Path("C:/wt/p"),))
+    with (
+        session.start(clone, temp=installed, backend="mayapy") as first,
+        session.start(worktree, temp=installed, backend="mayapy") as second,
+    ):
+        assert first.root != second.root
+        for started, params in ((first, clone), (second, worktree)):
+            assert isinstance(started.maya, FakeMaya)
+            env = started.maya.env
+            assert env["PYTHONPATH"].split(os.pathsep)[0] == str(params.sys_path[0])
+            assert env["MAYA_PLUG_IN_PATH"] == str(params.plug_in_path[0])
+            assert env[inmaya.PLUGINS] == "fbxmaya"
+            assert env[inmaya.MARKER] == str(started.work)
+
+
+def test_mayapy_takes_a_slot_of_its_own_range(installed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(slots.VARIABLE, "1")
+    monkeypatch.setenv(slots.MAYAPY_VARIABLE, "2")
+    with session.start(STANDALONE, temp=installed, backend="mayapy"):
+        assert json.loads((slots.DIR / "slot-2.holder").read_text(encoding="utf-8"))["pid"] == 4242
+    with session.start(STARTED, temp=installed):
+        assert (slots.DIR / "slot-1.holder").is_file()
+
+
+def test_a_failed_start_of_mayapy_names_its_log_and_frees_the_slot(
+    installed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The log outlives the session directory: it tells why the Maya did not start."""
+    monkeypatch.setenv(slots.VARIABLE, "1")
+
+    def wait_for_server(*args: object) -> None:
+        raise TimeoutError("no server")
+
+    monkeypatch.setattr(session.Session, "_wait_for_server", wait_for_server)
+    with (
+        pytest.raises(session.StartError) as raised,
+        session.start(STANDALONE, temp=installed, backend="mayapy") as started,
+    ):
+        assert started.log is not None
+        started.log.write_text("Traceback: no plugin", encoding="utf-8")
+        started.wait(1)
+    assert repr(str(started.log)) in str(raised.value)
+    assert started.log.read_text(encoding="utf-8") == "Traceback: no plugin"
+    assert not started.root.exists()
+    assert slot_free()

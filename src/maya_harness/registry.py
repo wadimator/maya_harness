@@ -12,6 +12,9 @@
 * The directories are under `SESSIONS`, not right in `%TEMP%`: the versions before kept theirs
   at `%TEMP%/maya_harness_*`, with a `runner_pid` in `state.json`; they would read the
   `state.json` of this version as broken and remove the directory of a live Maya a day later.
+* A standalone Maya (`mayapy`) has its directory under `MAYAPY_SESSIONS`, and `backend` in its
+  `state.json`: the versions before take only `maya.exe` for a live Maya, and their cleanup would
+  remove the directory of a live standalone one in `SESSIONS`. This version reads both.
 """
 
 from __future__ import annotations
@@ -28,7 +31,8 @@ from . import call, process
 
 PREFIX = "maya_harness_"
 STATE_FILE = "state.json"
-SESSIONS = Path("maya_harness") / "sessions"  # under the temp directory
+SESSIONS = Path("maya_harness") / "sessions"  # under the temp directory: the GUI Mayas
+MAYAPY_SESSIONS = Path("maya_harness") / "standalone-sessions"  # the standalone ones
 UNCLAIMED_AGE = 24 * 60 * 60  # seconds a directory without a readable state.json is kept
 
 
@@ -43,6 +47,7 @@ class State:
     started: float
     ttl: int
     maya_created: int
+    backend: str = "gui"
 
 
 @dataclass(frozen=True)
@@ -70,6 +75,7 @@ def read_state(root: Path) -> State | None:
             started=float(data["started"]),
             ttl=int(data["ttl"]),
             maya_created=int(data["maya_created"]),
+            backend=str(data.get("backend", "gui")),
         )
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
@@ -82,6 +88,11 @@ def write_state(root: Path, state: State) -> None:
     (root / STATE_FILE).write_text(json.dumps(asdict(state), ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def roots(temp: Path) -> list[Path]:
+    """The session directories under `temp`, of both backends."""
+    return [root for sessions in (SESSIONS, MAYAPY_SESSIONS) for root in (temp / sessions).glob(f"{PREFIX}*")]
+
+
 def remove_stale(
     temp: Path,
     now: Callable[[], float] = time.time,
@@ -89,7 +100,7 @@ def remove_stale(
 ) -> list[Path]:
     """Removes the session directories under `temp` nobody holds; returns them."""
     removed = []
-    for root in (temp / SESSIONS).glob(f"{PREFIX}*"):
+    for root in roots(temp):
         if not root.is_dir():
             continue
         state = read_state(root)
@@ -110,7 +121,7 @@ def remove_stale(
 def running(temp: Path, maya: Callable[[int, int], bool] = process.maya_alive) -> list[Record]:
     """The sessions under `temp` whose Maya is alive, the latest started last."""
     found = []
-    for root in (temp / SESSIONS).glob(f"{PREFIX}*"):
+    for root in roots(temp):
         state = read_state(root) if root.is_dir() else None
         if state is not None and maya(state.maya_pid, state.maya_created):
             found.append(Record(root, state))
@@ -147,6 +158,7 @@ def describe(record: Record, now: float) -> dict[str, Any]:
         "idle": round(now - idle_since),
         "busy": None if since is None else round(now - since),
         "ttl": record.state.ttl,
+        "backend": record.state.backend,
         "dir": str(record.root),
         "windows": process.window_titles(record.state.maya_pid),
     }

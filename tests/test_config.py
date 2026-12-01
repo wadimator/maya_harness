@@ -75,11 +75,30 @@ def test_scenarios_are_paths_from_the_root(tmp_path: Path) -> None:
         (root / "dev_tools" / "checks" / "runs.toml").resolve(),
     )
     assert load(write(tmp_path / "bare", "[tool.maya_harness]\n")).scenarios is None
+    assert scenarios.backend == "gui"
+
+
+def test_scenarios_take_the_backend(tmp_path: Path) -> None:
+    root = write(tmp_path, '[tool.maya_harness.scenarios]\ndir = "c"\nruns = "c/r.toml"\nbackend = "mayapy"\n')
+    scenarios = load(root).scenarios
+    assert scenarios is not None and scenarios.backend == "mayapy"
+
+
+@pytest.mark.parametrize("backend", ['"py"', "1"])
+def test_scenarios_refuse_an_unknown_backend(tmp_path: Path, backend: str) -> None:
+    root = write(tmp_path, f'[tool.maya_harness.scenarios]\ndir = "c"\nruns = "c/r.toml"\nbackend = {backend}\n')
+    with pytest.raises(ConfigError, match="backend is one of gui, mayapy"):
+        load(root)
 
 
 @pytest.mark.parametrize(
     "table",
-    ['dir = "checks"\n', 'dir = "checks"\nruns = "r.toml"\nprefix = "check_"\n', 'dir = "checks"\nruns = 1\n'],
+    [
+        'dir = "checks"\n',
+        'dir = "checks"\nruns = "r.toml"\nprefix = "check_"\n',
+        'dir = "checks"\nruns = 1\n',
+        'runs = "r.toml"\nbackend = "mayapy"\n',
+    ],
 )
 def test_scenarios_take_dir_and_runs_only(tmp_path: Path, table: str) -> None:
     root = write(tmp_path, f"[tool.maya_harness.scenarios]\n{table}")

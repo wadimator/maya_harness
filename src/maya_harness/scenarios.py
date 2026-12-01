@@ -14,7 +14,14 @@
   control = "1"            # absent for the scenario itself
   expect = "reopened.ma"   # the first failure of the control; only with control
   seconds = 51             # measured; `all` runs the longest first, so the Mayas end close together
+  gui = true               # runs in a GUI Maya, though the run is in mayapy; the same for every
+                           # run of the scenario
   ```
+
+  A scenario that needs the GUI (Qt windows, `scriptJob`, the GUI's MEL) is marked `gui`: it
+  goes to a GUI Maya of the same run. The mark is a scenario's, not a section's: the harness
+  cannot import a scenario to see its sections, so a section that needs the GUI is a scenario of
+  its own.
 
 Where the runs go — `pool`.
 """
@@ -28,7 +35,7 @@ from typing import Any, NamedTuple, TextIO
 from . import config, inmaya
 
 PREFIX = inmaya.SCENARIO_PREFIX
-RUN_KEYS = ("scenario", "control", "expect", "seconds")
+RUN_KEYS = ("scenario", "control", "expect", "seconds", "gui")
 
 
 class Refused(ValueError):
@@ -39,6 +46,7 @@ class Run(NamedTuple):
     scenario: str
     params: dict[str, str]
     expected: str  # the first failure a control must fail on; empty for a scenario
+    gui: bool = False  # runs in a GUI Maya whatever the backend of the run
 
 
 class Outcome(NamedTuple):
@@ -46,6 +54,7 @@ class Outcome(NamedTuple):
     ok: bool
     text: str
     maya: int  # the Maya's number; 0 for the one at --url
+    backend: str = "gui"  # of the Maya it ran in
 
 
 def load_runs(path: Path) -> list[Run]:
@@ -59,22 +68,27 @@ def load_runs(path: Path) -> list[Run]:
         raise Refused(f"{path}: no [[run]] entries")
     measured: list[tuple[float, Run]] = []
     seen: set[tuple[str, str]] = set()
+    marks: dict[str, bool] = {}
     for entry in entries:
         if not isinstance(entry, dict):
             raise Refused(f"{path}: {entry!r}: a run is a [[run]] table")
         unknown = sorted(set(entry) - set(RUN_KEYS))
         scenario, control, expected = entry.get("scenario"), entry.get("control", ""), entry.get("expect", "")
-        seconds = entry.get("seconds", 0)
+        seconds, gui = entry.get("seconds", 0), entry.get("gui", False)
         if unknown or not isinstance(scenario, str) or not scenario.startswith(PREFIX):
             raise Refused(f"{path}: {entry}: a run is {', '.join(RUN_KEYS)}, its scenario {PREFIX}<name>")
         if not isinstance(control, str) or not isinstance(expected, str) or bool(control) != bool(expected):
             raise Refused(f"{path}: {entry}: a control and its expect go together, as strings")
         if not isinstance(seconds, int | float) or isinstance(seconds, bool):
             raise Refused(f"{path}: {entry}: seconds must be a number")
+        if not isinstance(gui, bool):
+            raise Refused(f"{path}: {entry}: gui must be true or false")
+        if marks.setdefault(scenario, gui) != gui:
+            raise Refused(f"{path}: {entry}: gui is a mark of the scenario: every run of {scenario} has the same")
         if (scenario, control) in seen:
             raise Refused(f"{path}: {entry}: the run is listed twice")
         seen.add((scenario, control))
-        measured.append((seconds, Run(scenario, {"control": control} if control else {}, expected)))
+        measured.append((seconds, Run(scenario, {"control": control} if control else {}, expected, gui)))
     return [run for _, run in sorted(measured, key=lambda item: -item[0])]
 
 
@@ -94,7 +108,8 @@ def parse(items: list[str], table: list[Run]) -> list[Run]:
     if names == ["controls"]:
         return [run for run in table if run.params]
     expected = {(run.scenario, run.params["control"]): run.expected for run in table if run.params}
-    return [Run(name, params, expected.get((name, params.get("control", "")), "")) for name in names]
+    gui = {run.scenario for run in table if run.gui}
+    return [Run(name, params, expected.get((name, params.get("control", "")), ""), name in gui) for name in names]
 
 
 def refuse_unknown(runs: list[Run], scenarios: config.Scenarios) -> None:
@@ -141,14 +156,23 @@ def label_of(run: Run) -> str:
     return " ".join([run.scenario, *(f"{name}={value}" for name, value in run.params.items())])
 
 
+def maya_name(backend: str, number: int) -> str:
+    """The Maya a run ran in: `maya2`, `mayapy3`."""
+    return f"{'mayapy' if backend == 'mayapy' else 'maya'}{number}"
+
+
 def print_summary(runs: list[Run], outcomes: dict[int, Outcome], out: TextIO) -> bool:
     """The summary in the order of the runs; a run no Maya got to is «not run». True when every run passed."""
     print(file=out)
     for index, run in enumerate(runs):
         label = label_of(run)
         if index in outcomes:
-            seconds, _, text, maya = outcomes[index]
-            print(f"{label:<36} maya{maya} {seconds:6.1f} s  {text}", file=out, flush=True)
+            outcome = outcomes[index]
+            print(
+                f"{label:<36} {maya_name(outcome.backend, outcome.maya)} {outcome.seconds:6.1f} s  {outcome.text}",
+                file=out,
+                flush=True,
+            )
         else:
             print(f"{label:<36} {'':>14}  not run", file=out, flush=True)
     return passed(runs, outcomes)
@@ -167,6 +191,12 @@ def summary(runs: list[Run], outcomes: dict[int, Outcome]) -> dict[str, Any]:
         if outcome is None:
             row |= {"ok": False, "text": "not run"}
         else:
-            row |= {"ok": outcome.ok, "text": outcome.text, "seconds": round(outcome.seconds, 1), "maya": outcome.maya}
+            row |= {
+                "ok": outcome.ok,
+                "text": outcome.text,
+                "seconds": round(outcome.seconds, 1),
+                "maya": outcome.maya,
+                "backend": outcome.backend,
+            }
         rows.append(row)
     return {"success": passed(runs, outcomes), "runs": rows}

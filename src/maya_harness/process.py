@@ -12,6 +12,9 @@
   `SPARED_CPUS` of them: the PC stays usable while Maya works.
 * Maya is created suspended and put in the job before its first instruction: nothing it starts
   can escape the job.
+* Maya is created with `CREATE_NO_WINDOW`: a console Maya (`mayapy.exe`) gets a hidden console of
+  its own instead of sharing the runner's, where Ctrl+C and closing the terminal would kill a
+  released session. Windows ignores the flag for a GUI application (`maya.exe`).
 * Windows only: the Win32 API is in `win32`.
 """
 
@@ -31,6 +34,7 @@ SPARED_CPUS = 4  # the first logical CPUs, left to the user's own work while May
 SPARE_FROM = 8  # logical CPUs; on fewer, Maya gets all of them
 
 DESKTOP_PREFIX = "maya_harness_"
+IMAGES = ("maya.exe", "mayapy.exe")  # the GUI Maya and the standalone one
 MAIN_TITLE = "Autodesk MAYA"  # in the title of Maya's main window: "untitled - Autodesk MAYA 2025.3.1: untitled"
 
 
@@ -50,14 +54,14 @@ def environment_block(env: dict[str, str]) -> str:
 
 
 class MayaProcess:
-    """Maya at `maya` on a hidden desktop of its own, or on the user's with `visible`, in a job
-    object that kills it when the job handle closes.
+    """Maya started by `command` on a hidden desktop of its own, or on the user's with `visible`,
+    in a job object that kills it when the job handle closes.
 
     `number` tells apart the Mayas one harness process starts: each has a desktop of its own,
     named `maya_harness_<pid>_<number>`. `handle` is the process handle of Maya, open until
     `close` or `release`."""
 
-    def __init__(self, maya: Path, env: dict[str, str], visible: bool = False, number: int = 1) -> None:
+    def __init__(self, command: list[str], env: dict[str, str], visible: bool = False, number: int = 1) -> None:
         startup = win32.STARTUPINFOW(cb=ctypes.sizeof(win32.STARTUPINFOW))
         self.desktop = None
         if not visible:
@@ -74,11 +78,20 @@ class MayaProcess:
         process = win32.PROCESS_INFORMATION()
         block = environment_block(env)
         environment = ctypes.create_unicode_buffer(block, len(block))
-        command = ctypes.create_unicode_buffer(subprocess.list2cmdline([str(maya), "-hideConsole"]))
-        flags = win32.CREATE_SUSPENDED | win32.CREATE_UNICODE_ENVIRONMENT
+        command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+        flags = win32.CREATE_SUSPENDED | win32.CREATE_UNICODE_ENVIRONMENT | win32.CREATE_NO_WINDOW
         win32.checked(
             win32.kernel32.CreateProcessW(
-                None, command, None, None, False, flags, environment, None, ctypes.byref(startup), ctypes.byref(process)
+                None,
+                command_line,
+                None,
+                None,
+                False,
+                flags,
+                environment,
+                None,
+                ctypes.byref(startup),
+                ctypes.byref(process),
             )
         )
         self.handle, self.pid = process.hProcess, int(process.dwProcessId)
@@ -205,7 +218,7 @@ def _titles_on(desktop: object, pid: int) -> list[tuple[str, bool]]:
 
 def is_our_maya(image: str, created: int, recorded: int) -> bool:
     """Windows reuses pids: a pid names our Maya only together with its image and creation time."""
-    return Path(image).name.lower() == "maya.exe" and created == recorded
+    return Path(image).name.lower() in IMAGES and created == recorded
 
 
 def kill_maya(pid: int, recorded: int) -> bool:

@@ -13,11 +13,14 @@ the parent of the installed package, which is the `site-packages` of the project
 The runner calls the rest; a scenario does not:
 
 * `startup` is the session's `userSetup.py`: it reads `PLUGINS` and `TTL` from the environment.
+* `standalone` is all a standalone Maya (`mayapy.exe -c`) runs: Maya, the project's plugins and
+  dcc-mcp headless on the main thread, until the idle timer stops it.
 * `reload` drops packages from `sys.modules`, so the next import reads them from disk.
 * `run_scenario` imports a scenario fresh and runs it.
 
 The names of the files in the work directory and of the variables are here: the code in Maya
-and the runner both use them, and Maya gets only this module of the package.
+and the runner both use them, and Maya gets only this module of the package; a standalone Maya
+gets `win32` too.
 
 `maya.cmds` and `PySide6` are imported inside the functions that need them: the package's tests
 run without Maya.
@@ -29,6 +32,7 @@ import importlib
 import json
 import os
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable, Iterable, Iterator
@@ -39,6 +43,8 @@ MARKER = "MAYA_HARNESS_WORK"  # the work directory of the session; an artist's M
 PLUGINS = "MAYA_HARNESS_PLUGINS"  # the project's Maya plugins, `os.pathsep` between them
 TTL = "MAYA_HARNESS_TTL"  # idle minutes before Maya quits; 0 for never
 LAST_CALL = "last_call"  # in the work directory: its mtime is the end of the last call
+LOG = "MAYA_HARNESS_LOG"  # the file a standalone Maya writes its output to, outside the session directory
+IDLE_EVERY = 60.0  # seconds between the looks of the idle timer of a standalone Maya
 STARTUP = "startup.txt"  # in the work directory: how far `startup` got, or its traceback
 SCENARIO_PREFIX = "check_"  # a scenario's module name; the modules with it are dropped before each run
 
@@ -154,6 +160,90 @@ def _start_idle_timer(last_call: Path, ttl: int) -> None:
     timer.timeout.connect(quit_when_idle)
     timer.start(60 * 1000)
     __main__._maya_harness_idle_timer = timer  # a timer nobody holds is collected and stops
+
+
+def standalone() -> None:
+    """All a standalone Maya runs; does not return. `STARTUP` tells how far it got; an error is
+    left to the caller, which writes its traceback there.
+
+    * The output of Python, Maya, MEL and the plugins goes to the file `LOG`, before Maya starts.
+    * Maya as the GUI one has it: the parallel evaluation and an infinite undo queue (a standalone
+      Maya starts with `off` and 10 steps). A shading node made and deleted loads the shading
+      library, which registers `nodeGraphEditorInfo`: without it, how a scene saves depends on
+      whether the process made a shader before. `currentTimeUnitToDisplayFPSString.mel` is
+      sourced: Maya calls its procedure on every change of `currentUnit -time`, a scene opened
+      too, and only the GUI sources it on its start.
+    * The project's Maya plugins; dcc-mcp is not a plugin here but `serve_headless`, on the main
+      thread, until `stop_event`.
+    * The idle timer is a thread (no Qt loop here): it sets `stop_event` once `LAST_CALL` is older
+      than `TTL` minutes. dcc-mcp looks at the event between calls, so a running call ends first;
+      the caller touches `LAST_CALL` while it waits (`call`). Not `cmds.quit` from the thread:
+      `cmds` belongs to the main thread.
+    * The end is `TerminateProcess`: `os._exit` crashes Maya as it unloads its libraries (a dump
+      and a `[Recovered]` scene in `TEMP`, a crash report window), `sys.exit` and `uninitialize`
+      are slow.
+    """
+    _redirect_output(Path(os.environ[LOG]))
+    import maya.standalone  # type: ignore[import-not-found]
+
+    maya.standalone.initialize(name="python")
+    import maya.cmds as cmds
+    import maya.mel as mel  # type: ignore[import-not-found]
+
+    work = work_dir()
+    status = work / STARTUP
+    status.write_text("maya.standalone initialized", encoding="utf-8")
+    cmds.evaluationManager(mode="parallel")
+    cmds.undoInfo(state=True, infinity=True)
+    cmds.delete(cmds.shadingNode("lambert", asShader=True))
+    mel.eval('source "currentTimeUnitToDisplayFPSString.mel"')
+    last_call = work / LAST_CALL
+    last_call.touch()
+    for plugin in (plugin for plugin in os.environ.get(PLUGINS, "").split(os.pathsep) if plugin):
+        cmds.loadPlugin(plugin, quiet=True)
+    status.write_text("plugins loaded", encoding="utf-8")
+    stop_event = threading.Event()
+    ttl = int(os.environ.get(TTL) or 0)
+    if ttl > 0:
+        threading.Thread(target=_stop_when_idle, args=(last_call, ttl, stop_event), daemon=True).start()
+    from dcc_mcp_maya.headless import serve_headless  # type: ignore[import-not-found]
+
+    serve_headless(port=int(os.environ["DCC_MCP_MAYA_PORT"]), gateway_port=0, stop_event=stop_event)
+    _terminate()
+
+
+def _redirect_output(log: Path) -> None:
+    """Points the descriptors 1 and 2, the standard handles of the process and `sys.stdout` and
+    `sys.stderr` at `log`: Maya and its plugins write to the handles, Python to the streams."""
+    import msvcrt
+
+    from . import win32
+
+    descriptor = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+    for number, handle in ((1, win32.STD_OUTPUT_HANDLE), (2, win32.STD_ERROR_HANDLE)):
+        os.dup2(descriptor, number)
+        # The CRT's dup2 sets the standard handle too, but only in a console application.
+        win32.kernel32.SetStdHandle(handle, msvcrt.get_osfhandle(number))
+    os.close(descriptor)
+    sys.stdout = open(1, "w", encoding="utf-8", buffering=1, closefd=False)
+    sys.stderr = open(2, "w", encoding="utf-8", buffering=1, closefd=False)
+
+
+def _stop_when_idle(last_call: Path, ttl: int, stop_event: threading.Event, every: float = IDLE_EVERY) -> None:
+    """Sets `stop_event` once `last_call` is older than `ttl` minutes; looks every `every` seconds."""
+    while not stop_event.wait(every):
+        try:
+            idle = time.time() - last_call.stat().st_mtime
+        except OSError:
+            continue
+        if idle > ttl * 60:
+            stop_event.set()
+
+
+def _terminate() -> None:
+    from . import win32
+
+    win32.kernel32.TerminateProcess(win32.kernel32.GetCurrentProcess(), 0)
 
 
 def reload(packages: Iterable[str], prefix: str = "") -> None:

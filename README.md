@@ -1,10 +1,12 @@
 # maya_harness
 
-Изолированная GUI-Maya 2025 для разработки плагина: поднять, выполнить код, посмотреть
-состояние, закрыть. Удобна человеку и агенту: Maya работает на скрытом рабочем столе, со своими
-настройками и окружением, и не трогает Maya и настройки художника.
+Изолированная Maya 2025 для разработки плагина — GUI-Maya или standalone `mayapy`: поднять,
+выполнить код, посмотреть состояние, закрыть. Удобна человеку и агенту: Maya работает на
+скрытом рабочем столе, со своими настройками и окружением, и не трогает Maya и настройки
+художника. Standalone-Maya занимает меньше памяти, но без окон и GUI
+([docs/design.md](docs/design.md), «Процесс mayapy», «Паритет с GUI»).
 
-* `maya-harness start` — поднять Maya проекта и оставить её работать;
+* `maya-harness start [--backend mayapy]` — поднять Maya проекта и оставить её работать;
 * `maya-harness exec -c "<код>"` — выполнить код в ней и напечатать результат;
 * `maya-harness status` — какие Maya запущены;
 * `maya-harness stop` — убить;
@@ -19,10 +21,12 @@ Maya. Как устроен запуск и почему — [docs/design.md](do
 ## Что нужно
 
 * Windows и Autodesk Maya 2025. Maya ищется так: `maya.exe` рядом с `MAYAPY_EXE`, иначе в
-  `MAYA_LOCATION`, иначе в `C:\Program Files\Autodesk\Maya2025`.
+  `MAYA_LOCATION`, иначе в `C:\Program Files\Autodesk\Maya2025`; `mayapy.exe` — сам
+  `MAYAPY_EXE`, иначе там же.
 * Установленный модуль dcc-mcp-maya: `.mod` из `MAYA_HARNESS_DCC_MCP_MOD`, иначе
   `Documents\maya\modules\dcc_mcp_maya.mod`. Пути в `.mod` — абсолютные: раннер копирует его в
-  каталог сеанса.
+  каталог сеанса. Standalone-Maya нужен его `dcc_mcp_maya.headless` (dcc-mcp-core 0.19.64 или
+  новее).
 * Python 3.11 и [uv](https://docs.astral.sh/uv/). Пакет — только стандартная библиотека.
 
 ## Установка
@@ -60,10 +64,14 @@ plugins = ["fbxmaya"]             # плагины Maya, загружаемые 
 plug_in_path = ["maya_plugins"]   # MAYA_PLUG_IN_PATH: свои плагины Maya проекта
 reload = ["UE_exporter"]          # пакеты, которые exec --reload и run выгружают из sys.modules
 
-[tool.maya_harness.scenarios]     # только для run; нужны оба ключа
+[tool.maya_harness.scenarios]     # для run; нужны dir и runs
 dir = "dev_tools/maya_checks"     # сценарии check_*.py
 runs = "dev_tools/maya_checks/runs.toml"  # таблица прогонов: что гонят run all, scenarios и controls
+backend = "mayapy"                # по выбору: Maya для run и start, "gui" по умолчанию
 ```
+
+Standalone-Maya грузит только `plugins`: плагины, которые GUI-Maya грузит сама (`fbxmaya`),
+перечисляются явно. Для `start --backend mayapy` и `exec` раздел `scenarios` не нужен.
 
 `sys_path` и `plugins` запоминаются при `start`: правка настроек действует со следующего
 `start`.
@@ -72,12 +80,12 @@ runs = "dev_tools/maya_checks/runs.toml"  # таблица прогонов: ч�
 
 | Команда | Что делает |
 | --- | --- |
-| `start [--visible] [--ttl МИН] [--slot-wait СЕК]` | поднять Maya проекта; печатает pid и адрес. `--visible` — на обычном рабочем столе; `--ttl` — закрыться после стольких минут простоя, 60 по умолчанию, `0` — без предела; `--slot-wait` — сколько ждать свободный слот, по умолчанию без предела |
+| `start [--backend gui\|mayapy] [--visible] [--ttl МИН] [--slot-wait СЕК]` | поднять Maya проекта; печатает pid и адрес. `--backend` — GUI-Maya или standalone, по умолчанию `backend` настроек или `gui`; `--visible` — GUI-Maya на обычном рабочем столе (с `--backend mayapy` — отказ: окон нет); `--ttl` — закрыться после стольких минут простоя, 60 по умолчанию, `0` — без предела; `--slot-wait` — сколько ждать свободный слот, по умолчанию без предела |
 | `exec [URL] (-c КОД \| -f ФАЙЛ) [--reload] [--timeout СЕК] [--json]` | выполнить код; печатает stdout, stderr и значение последнего выражения, если код им кончается. `--timeout` — срок ожидания ответа, больше 0 и до 86400 с, 900 по умолчанию; пока ответа нет, раз в 30 с — признак жизни в stderr. Без URL — последняя запущенная Maya этого корня проекта (worktree — другой корень, своя Maya). `--reload` — сначала выгрузить пакеты из `reload` |
-| `status [--json]` | все Maya maya_harness этого пользователя: проект, pid, адрес, возраст, простой или идущий вызов (`busy`), окна Maya; в тексте ещё слоты машины и их держатели (`--json` — только сеансы) |
+| `status [--json]` | все Maya maya_harness этого пользователя: проект, backend, pid, адрес, возраст, простой или идущий вызов (`busy`), окна Maya; в тексте ещё слоты машины и их держатели (`--json` — только сеансы) |
 | `stop [URL \| --project \| --all-mine]` | убить последнюю Maya этого проекта, Maya по адресу, все Maya проекта или все свои — сразу, если pid по-прежнему её; перед этим напечатать её простой или идущий вызов (`busy`) и заголовки окон (модальный диалог виден там), после — удалить каталог сеанса. Идущий в эту Maya вызов обрывается |
-| `run (СЦЕНАРИИ \| all \| scenarios \| controls) [ПАРАМЕТР=ЗНАЧЕНИЕ] [--jobs N] [--url URL] [--visible] [--slot-wait СЕК] [--json]` | прогнать сценарии в своих Maya (`--jobs`, 6 по умолчанию; Maya, не дождавшаяся слота за `--slot-wait`, выбывает) или по очереди в Maya по адресу; `ПАРАМЕТР` — `control` или `section` одного сценария. Отчёт каждого прогона и сводка; `--json` — сводка одной строкой, отчёты в stderr. Сценарии и контроли — [docs/scenarios.md](docs/scenarios.md) |
-| `doctor` | Maya, `.mod`, пути в нём, версия модуля; патч DCC_MCP — если `MAYA_HARNESS_DCC_MCP_PATCH` указывает на клон DCC_MCP |
+| `run (СЦЕНАРИИ \| all \| scenarios \| controls) [ПАРАМЕТР=ЗНАЧЕНИЕ] [--backend gui\|mayapy] [--jobs N] [--url URL] [--visible] [--slot-wait СЕК] [--json]` | прогнать сценарии в своих Maya (`--backend`, записи `gui = true` — в GUI-Maya того же прогона; `--jobs`, 6 по умолчанию, — Maya одного прогона сразу; Maya, не дождавшаяся слота за `--slot-wait`, выбывает) или по очереди в Maya по адресу; `ПАРАМЕТР` — `control` или `section` одного сценария. Отчёт каждого прогона и сводка; `--json` — сводка одной строкой, отчёты в stderr. Сценарии и контроли — [docs/scenarios.md](docs/scenarios.md) |
+| `doctor [--types]` | Maya, `mayapy.exe`, `.mod`, пути в нём, версия модуля, модуль `dcc_mcp_maya.headless`; патч DCC_MCP — если `MAYA_HARNESS_DCC_MCP_PATCH` указывает на клон DCC_MCP. `--types` — по очереди поднять GUI- и standalone-Maya проекта и напечатать типы узлов, которых нет в standalone (`INFO`) |
 
 Коды возврата: `0` — успех; `1` — код упал или проверка не прошла; `2` — ничего не запущено
 (нет Maya, нет `.mod`, нет сеанса, нет свободного слота за `--slot-wait`, Maya не поднялась за 180 с). `exec` без ответа Maya
@@ -104,6 +112,13 @@ JSON — заканчивай код `json.dumps(...)`.
 * Освободить слот — `maya-harness stop <url>` той Maya; забытая Maya из `start` отпустит его
   сама по `--ttl`.
 * `status` показывает занятые слоты и их держателей.
+* Standalone-Maya берёт слот из своего диапазона: `MAYA_HARNESS_MAYAPY_SLOTS` (без неё — тот же
+  предел `MAYA_HARNESS_SLOTS`), сначала слоты выше GUI-диапазона, затем общие. Профиль
+  `MAYA_HARNESS_SLOTS=6`, `MAYA_HARNESS_MAYAPY_SLOTS=9` — не больше 6 GUI-Maya и 9 Maya всего.
+  Переменные должны быть одинаковы у всех раннеров машины; версия до этой видит в `status`
+  только GUI-слоты. mayapy занимает меньше памяти, но выигрыш 9 Maya над 6 зависит от
+  сценариев и процессора и не гарантирован. `run --jobs 9` — число Maya одного прогона, предел
+  слотов он не меняет.
 
 ## API для библиотеки
 
@@ -120,6 +135,10 @@ with session.start(params, visible=False, env=None) as s:
     s.wait()  # session.STARTUP_TIMEOUT by default
     result = s.execute("import maya.cmds as c; c.about(v=True)", 60)
     print(result.success, result.value())
+
+with session.start(params, backend="mayapy") as s:  # standalone: the same API
+    s.wait()
+    print(s.execute("import maya.cmds as c; c.about(batch=True)", 60).value())  # True
 ```
 
 * `start` ждёт свободный слот машины (`slot_wait` — секунд, `None` — без предела; не
@@ -135,6 +154,8 @@ with session.start(params, visible=False, env=None) as s:
 * `release()` — только чтобы Maya пережила процесс (так делает `maya-harness start`): ни Maya,
   ни каталог тогда не удаляются, а `state.json` в каталоге даёт `status`, `exec` и `stop` её
   найти. `command="start"` у `start` — подпись слота для такой Maya, по умолчанию `"run"`.
+* `backend="mayapy"` — standalone-Maya: настройки сценариев не нужны, слот — из диапазона mayapy,
+  `Session.log` — путь к логу её вывода, он переживает `close`.
 * `env` — базовое окружение, по умолчанию `os.environ`: по нему ищутся `maya.exe` и `.mod`, из
   него строится окружение Maya. `MAYA_*`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONSTARTUP` и
   `VIRTUAL_ENV` пакет убирает из него всё равно.
@@ -150,6 +171,19 @@ uv run --frozen --exact maya-harness exec -c "import json, maya.cmds as c; json.
 uv run --frozen --exact maya-harness exec --reload -f probe.py --json
 uv run --frozen --exact maya-harness stop
 ```
+
+Standalone-Maya для проб — тем же рецептом проекта (`just maya` — см. «Установка»):
+
+```powershell
+just maya start --backend mayapy
+just maya exec --reload -f probe.py --json
+just maya status
+just maya stop
+just maya run --backend mayapy all    # если у проекта есть сценарии
+```
+
+Пути и плагины берутся из настроек проекта текущего каталога: клон, его worktree и копия
+поднимают каждый свою Maya со своими путями.
 
 * Разовая проба — файлом во временном каталоге и `exec -f`, а не файлом в репозитории.
 * Код идёт в главный поток Maya. Пока Maya открывает или сохраняет сцену, вызов получает отказ
@@ -181,8 +215,9 @@ https://github.com/wadimator/maya_harness
 3. Команда. Если в проекте есть justfile — рецепт
    `maya *arguments: uv run --frozen --exact maya-harness {{ arguments }}`.
    Если у плагина уже есть свой раннер Maya — скажи об этом и не удаляй его без моего решения.
-4. Инструкции агентам. В AGENTS.md (или что использует проект) — строка: GUI-Maya для проверок —
-   `maya-harness start`, затем `exec`, в конце `stop`; разовые пробы — файлом вне репозитория.
+4. Инструкции агентам. В AGENTS.md (или что использует проект) — строка: Maya для проверок —
+   `maya-harness start` (GUI) или `maya-harness start --backend mayapy` (standalone, без окон),
+   затем `exec`, в конце `stop`; разовые пробы — файлом вне репозитория.
 5. Проверка. `maya-harness doctor`, затем `start`, `exec -c` с импортом пакета плагина,
    `stop`. Сообщи, что изменено и что напечатала каждая команда.
 ```

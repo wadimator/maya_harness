@@ -1,6 +1,9 @@
 import json
 import os
+import subprocess
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -189,3 +192,138 @@ def test_startup_stops_at_a_missing_plugin(cmds: FakeCmds, monkeypatch: pytest.M
         inmaya.startup()
     assert cmds.plugins == []
     assert (tmp_path / inmaya.STARTUP).read_text(encoding="utf-8") == "userSetup.py loaded"
+
+
+class FakeStandalone(FakeCmds):
+    """`maya.cmds`, `maya.mel`, `maya.standalone` and dcc-mcp headless for `standalone`: the calls in their order."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[str] = []
+
+    def initialize(self, name: str) -> None:
+        self.calls.append(f"initialize {name}")
+
+    def evaluationManager(self, mode: str) -> None:  # noqa: N802
+        self.calls.append(f"evaluationManager {mode}")
+
+    def undoInfo(self, state: bool, infinity: bool) -> None:  # noqa: N802
+        self.calls.append(f"undoInfo {state} {infinity}")
+
+    def shadingNode(self, kind: str, asShader: bool) -> str:  # noqa: N802, N803
+        self.calls.append(f"shadingNode {kind}")
+        return "lambert2"
+
+    def delete(self, node: str) -> None:
+        self.calls.append(f"delete {node}")
+
+    def eval(self, code: str) -> None:
+        self.calls.append(code)
+
+    def loadPlugin(self, name: str, quiet: bool) -> None:  # noqa: N802
+        super().loadPlugin(name, quiet)
+        self.calls.append(f"loadPlugin {name}")
+
+    def serve_headless(self, port: int, gateway_port: int, stop_event: object) -> None:
+        self.calls.append(f"serve_headless {port} {gateway_port}")
+
+
+@pytest.fixture
+def standalone(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeStandalone:
+    fake = FakeStandalone()
+    maya = types.ModuleType("maya")
+    for name in ("cmds", "mel", "standalone"):
+        setattr(maya, name, fake)
+        monkeypatch.setitem(sys.modules, f"maya.{name}", fake)  # type: ignore[arg-type]
+    monkeypatch.setitem(sys.modules, "maya", maya)
+    dcc = types.ModuleType("dcc_mcp_maya")
+    dcc.headless = fake  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "dcc_mcp_maya", dcc)
+    monkeypatch.setitem(sys.modules, "dcc_mcp_maya.headless", fake)  # type: ignore[arg-type]
+    monkeypatch.setenv(inmaya.MARKER, str(tmp_path))
+    monkeypatch.setenv(inmaya.LOG, str(tmp_path / "maya.log"))
+    monkeypatch.setenv(inmaya.TTL, "0")
+    monkeypatch.setenv("DCC_MCP_MAYA_PORT", "4567")
+    monkeypatch.setattr(inmaya, "_redirect_output", lambda log: fake.calls.append(f"redirect {log.name}"))
+    monkeypatch.setattr(inmaya, "_terminate", lambda: fake.calls.append("terminate"))
+    return fake
+
+
+def test_standalone_starts_maya_as_the_gui_one_then_serves(
+    standalone: FakeStandalone, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv(inmaya.PLUGINS, os.pathsep.join(["fbxmaya", "", "gameFbxExporter"]))
+    inmaya.standalone()
+    assert standalone.calls == [
+        "redirect maya.log",
+        "initialize python",
+        "evaluationManager parallel",
+        "undoInfo True True",
+        "shadingNode lambert",
+        "delete lambert2",
+        'source "currentTimeUnitToDisplayFPSString.mel"',
+        "loadPlugin fbxmaya",
+        "loadPlugin gameFbxExporter",
+        "serve_headless 4567 0",
+        "terminate",
+    ]
+    assert (tmp_path / inmaya.LAST_CALL).is_file()
+    assert (tmp_path / inmaya.STARTUP).read_text(encoding="utf-8") == "plugins loaded"
+
+
+def test_standalone_stops_at_a_missing_plugin(
+    standalone: FakeStandalone, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    standalone.missing = "no_such_plugin"
+    monkeypatch.setenv(inmaya.PLUGINS, "no_such_plugin")
+    with pytest.raises(RuntimeError, match="no_such_plugin"):
+        inmaya.standalone()
+    assert not any(call.startswith(("serve_headless", "terminate")) for call in standalone.calls)
+    assert (tmp_path / inmaya.STARTUP).read_text(encoding="utf-8") == "maya.standalone initialized"
+
+
+def test_standalone_with_a_ttl_starts_the_idle_thread(
+    standalone: FakeStandalone, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[object] = []
+    monkeypatch.setenv(inmaya.TTL, "5")
+    monkeypatch.setattr(inmaya, "_stop_when_idle", lambda *args: started.append(args[1]))
+    inmaya.standalone()
+    assert started == [5]
+
+
+def test_the_idle_thread_stops_only_an_idle_maya(tmp_path: Path) -> None:
+    """It compares the age of `last_call` with the TTL; a long call keeps it young (`call`)."""
+    last_call = tmp_path / inmaya.LAST_CALL
+    last_call.touch()
+    stop = threading.Event()
+    thread = threading.Thread(target=inmaya._stop_when_idle, args=(last_call, 1, stop, 0.01), daemon=True)
+    thread.start()
+    assert not stop.wait(0.2)  # younger than a minute
+    os.utime(last_call, (time.time() - 61,) * 2)
+    assert stop.wait(5)
+    thread.join(5)
+
+
+def test_the_output_goes_to_the_log(tmp_path: Path) -> None:
+    """Python, and what writes to the descriptors and the standard handles, as Maya does."""
+    log = tmp_path / "maya.log"
+    code = (
+        "import ctypes, os, sys\n"
+        "from pathlib import Path\n"
+        "from maya_harness import inmaya, win32\n"
+        "inmaya._redirect_output(Path(sys.argv[1]))\n"
+        "print('python out')\n"
+        "print('python err', file=sys.stderr)\n"
+        "os.write(1, b'descriptor' + bytes([10]))\n"
+        "written = ctypes.c_ulong()\n"
+        "handle = ctypes.windll.kernel32.GetStdHandle(win32.STD_OUTPUT_HANDLE)\n"
+        "line = b'handle' + bytes([10])\n"
+        "ctypes.windll.kernel32.WriteFile(ctypes.c_void_p(handle), line, len(line), ctypes.byref(written), None)\n"
+    )
+    source = Path(inmaya.__file__).parents[1]
+    env = dict(os.environ, PYTHONPATH=str(source))
+    done = subprocess.run([sys.executable, "-c", code, str(log)], env=env, capture_output=True, check=False)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == b""
+    assert log.read_text(encoding="utf-8").splitlines() == ["python out", "python err", "descriptor", "handle"]

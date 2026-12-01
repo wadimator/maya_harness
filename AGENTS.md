@@ -2,9 +2,10 @@
 
 ## Описание проекта
 
-maya_harness — пакет и команда `maya-harness`: изолированная GUI-Maya 2025 для разработки
-плагина. Поднять Maya на скрытом рабочем столе, выполнить в ней код через
-[dcc-mcp-maya](https://github.com/dcc-mcp/dcc-mcp-maya), посмотреть состояние, закрыть.
+maya_harness — пакет и команда `maya-harness`: изолированная Maya 2025 для разработки плагина,
+GUI-Maya или standalone `mayapy` (`--backend mayapy`). Поднять Maya на скрытом рабочем столе,
+выполнить в ней код через [dcc-mcp-maya](https://github.com/dcc-mcp/dcc-mcp-maya), посмотреть
+состояние, закрыть.
 Плагины подключают пакет dev-зависимостью; детали — [README.md](README.md).
 Архитектура — [docs/design.md](docs/design.md).
 
@@ -24,7 +25,8 @@ maya_harness — пакет и команда `maya-harness`: изолирова
 * Выпуск версии: `just release-prep X.Y.Z` — коммит версии, тег, колесо, черновик описания;
   push и релиз — руками ([docs/contributing.md](docs/contributing.md), «Версия и релиз»)
 * Запуск: `uv run --frozen --exact maya-harness <команда>` — `start`, `stop`, `status`,
-  `exec`, `doctor`; **требует Maya 2025 и dcc-mcp-maya**
+  `exec`, `doctor`; **требует Maya 2025 и dcc-mcp-maya**. Standalone-проба:
+  `start --backend mayapy`, `exec -f <проба> --json`, `stop`
 
 ## Инварианты проекта
 

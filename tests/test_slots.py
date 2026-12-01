@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -129,7 +130,7 @@ def test_a_waiting_harness_says_whom_it_waits_for(
     after = slots.Holder(2, 33, 3, "UE_exporter", "run", "http://127.0.0.1:7/mcp", "", time.time())
     tries = iter([None] * 5 + [slots.Slot(1, tmp_path / "slot-1", None)])
     seen = iter([[started, running]] * 3 + [[started, after]])
-    monkeypatch.setattr(slots, "try_take", lambda directory=None: next(tries))
+    monkeypatch.setattr(slots, "try_take", lambda directory=None, backend="gui": next(tries))
     monkeypatch.setattr(slots, "holders", lambda directory=None: next(seen))
     assert slots.take(None).number == 1
     err = capsys.readouterr().err
@@ -152,7 +153,7 @@ def test_a_slot_found_on_the_second_try_is_taken_without_a_word(
 ) -> None:
     """A probe of `status` takes a free slot for a moment: one miss is no reason to say all are taken."""
     tries = iter([None, slots.Slot(1, tmp_path / "slot-1", None)])
-    monkeypatch.setattr(slots, "try_take", lambda directory=None: next(tries))
+    monkeypatch.setattr(slots, "try_take", lambda directory=None, backend="gui": next(tries))
     monkeypatch.setattr(slots, "pause", lambda seconds: None)
     slots.take(None)
     assert capsys.readouterr().err == ""
@@ -176,3 +177,138 @@ def test_a_maya_of_start_in_a_call_is_busy_not_idle(tmp_path: Path) -> None:
     (tmp_path / "in_call").write_text(json.dumps({"pid": os.getpid(), "since": now - 600}), encoding="utf-8")
     holder = slots.Holder(1, 11, 1, "p", "start", "http://x", str(tmp_path), now - 1200)
     assert holder.line(now) == "slot 1: Maya 11 p, start, 20 min, busy 10 min; free it: maya-harness stop http://x"
+
+
+def profile(monkeypatch: pytest.MonkeyPatch, gui: str = "6", mayapy: str = "9") -> None:
+    monkeypatch.setenv(slots.VARIABLE, gui)
+    monkeypatch.setenv(slots.MAYAPY_VARIABLE, mayapy)
+
+
+def take_all(backend: slots.Backend) -> list[slots.Slot]:
+    taken = []
+    while (slot := slots.try_take(backend=backend)) is not None:
+        taken.append(slot)
+    return taken
+
+
+def release(taken: list[slots.Slot]) -> None:
+    for slot in taken:
+        slot.release()
+
+
+def test_mayapy_takes_the_slots_above_the_gui_ones_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    """6/9: three standalone Mayas leave the six GUI slots free; then nothing is left for either."""
+    profile(monkeypatch)
+    mayapy = [slots.try_take(backend="mayapy") for _ in range(3)]
+    gui = take_all("gui")
+    try:
+        assert [slot.number for slot in mayapy if slot] == [7, 8, 9]
+        assert [slot.number for slot in gui] == [1, 2, 3, 4, 5, 6]
+        assert slots.try_take(backend="gui") is None
+        assert slots.try_take(backend="mayapy") is None
+    finally:
+        release([slot for slot in mayapy if slot] + gui)
+
+
+def test_six_gui_mayas_leave_three_slots_to_mayapy(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile(monkeypatch)
+    gui = take_all("gui")
+    mayapy = take_all("mayapy")
+    try:
+        assert [slot.number for slot in gui] == [1, 2, 3, 4, 5, 6]
+        assert [slot.number for slot in mayapy] == [7, 8, 9]
+    finally:
+        release(gui + mayapy)
+
+
+def test_nine_mayapy_take_every_slot_and_leave_none_to_gui(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile(monkeypatch)
+    mayapy = take_all("mayapy")
+    try:
+        assert [slot.number for slot in mayapy] == [7, 8, 9, 1, 2, 3, 4, 5, 6]
+        assert slots.try_take(backend="gui") is None
+    finally:
+        release(mayapy)
+
+
+def test_concurrent_takes_stay_within_both_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """30 takes at once, either backend: at most 9 in all, at most 6 of them GUI, no slot twice."""
+    profile(monkeypatch)
+    slots.DIR.mkdir(parents=True, exist_ok=True)
+    barrier = threading.Barrier(30)
+    got: list[tuple[str, slots.Slot]] = []
+    lock = threading.Lock()
+
+    def one(backend: slots.Backend) -> None:
+        barrier.wait()
+        slot = slots.try_take(backend=backend)
+        if slot is not None:
+            with lock:
+                got.append((backend, slot))
+
+    threads = [threading.Thread(target=one, args=("gui" if n % 2 else "mayapy",)) for n in range(30)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    try:
+        numbers = [slot.number for _, slot in got]
+        assert len(numbers) == 9 and len(set(numbers)) == 9
+        assert all(number <= 6 for backend, slot in got if backend == "gui" for number in [slot.number])
+        assert sum(backend == "gui" for backend, _ in got) <= 6
+    finally:
+        release([slot for _, slot in got])
+
+
+def test_without_the_mayapy_variable_mayapy_shares_the_gui_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(slots.VARIABLE, "2")
+    mayapy = take_all("mayapy")
+    try:
+        assert [slot.number for slot in mayapy] == [1, 2]
+        assert slots.capacity() == 2
+        assert slots.try_take(backend="gui") is None
+    finally:
+        release(mayapy)
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "two"])
+def test_a_wrong_number_of_mayapy_slots_is_refused(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv(slots.MAYAPY_VARIABLE, value)
+    with pytest.raises(slots.NoSlot, match=slots.MAYAPY_VARIABLE):
+        slots.take(0, backend="mayapy")
+
+
+def test_a_mayapy_wait_names_its_own_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile(monkeypatch, "1", "1")
+    held = slots.take(0, backend="mayapy")
+    try:
+        with pytest.raises(slots.NoSlot, match=f"all 1 Maya slots stayed taken for 0 s; {slots.MAYAPY_VARIABLE}"):
+            slots.take(0, backend="mayapy")
+    finally:
+        held.release()
+
+
+def test_holders_cover_the_slots_of_both_backends(monkeypatch: pytest.MonkeyPatch) -> None:
+    profile(monkeypatch)
+    extra = slots.take(0, backend="mayapy")
+    try:
+        assert extra.number == 7
+        assert slots.capacity() == 9
+        assert slots.holders() == [slots.Holder(7)]
+    finally:
+        extra.release()
+    assert slots.holders() == []
+
+
+def test_an_extra_slot_given_to_a_process_comes_free_when_it_is_killed(
+    own_slots: Path, monkeypatch: pytest.MonkeyPatch, stub: Stub
+) -> None:
+    profile(monkeypatch, "1", "2")
+    holder = stub(HOLD, stdin=subprocess.PIPE)
+    slot = slots.take(0, backend="mayapy")
+    assert slot.number == 2
+    slot.give(holder._handle)  # type: ignore[attr-defined]
+    assert slots.holders() == [slots.Holder(2)]
+    holder.kill()
+    holder.wait(5)
+    assert slots.holders() == []

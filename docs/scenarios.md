@@ -15,7 +15,13 @@ reload = ["My_Plugin", "_live"]           # пакеты, которые выг�
 [tool.maya_harness.scenarios]
 dir = "dev_tools/maya_checks"             # сценарии check_*.py; первым в sys.path Maya
 runs = "dev_tools/maya_checks/runs.toml"  # таблица прогонов: что гонят `run all`, `scenarios` и `controls`
+backend = "mayapy"                        # по выбору: "gui" (по умолчанию) или "mayapy"
 ```
+
+`backend` — в какой Maya идут `run` и `start` проекта: GUI-Maya или standalone `mayapy.exe`
+([design.md](design.md), «Процесс mayapy»). Флаг `--backend` главнее настройки. Standalone-Maya
+грузит только плагины из `[tool.maya_harness].plugins`: плагины, которые GUI грузит сам
+(`fbxmaya`), перечисляются там явно.
 
 Таблица прогонов — TOML, по записи на прогон:
 
@@ -33,6 +39,18 @@ seconds = 8
 
 Сценарий без контроля — запись без `control` и `expect`; контроль — с обоими.
 
+Сценарию, которому нужен GUI (окна Qt, `scriptJob`, `workspaceControl`, процедуры MEL из GUI),
+ставится `gui = true` у всех его записей:
+
+```toml
+[[run]]
+scenario = "check_window"
+gui = true                  # в GUI-Maya, даже когда прогон идёт в mayapy
+```
+
+Пометка — у сценария, а не у секции: раннер не импортирует сценарий без Maya. Секцию, которой
+нужен GUI, выносят в свой сценарий с `gui = true`.
+
 ## Запуск
 
 ```powershell
@@ -44,6 +62,7 @@ just maya run controls                       # только контроли
 just maya run --jobs 1 all                   # в одной Maya
 just maya run check_window control=busy      # один контроль
 just maya run check_bake section=film        # одна секция сценария
+just maya run --backend mayapy all           # в standalone-Maya; записи gui = true — в GUI-Maya
 ```
 
 `just maya` — рецепт `uv run --frozen --exact maya-harness {{ arguments }}` плагина.
@@ -58,11 +77,18 @@ just maya run check_bake section=film        # одна секция сцена�
   одновременно»): при `--jobs 3` и двух свободных слотах поднимаются две, третья — когда слот
   освободится, если прогоны ещё остались; не осталось — перестаёт ждать. `--slot-wait СЕК` —
   сколько ждать; не дождавшаяся Maya выбывает, код `2` — только если не поднялась ни одна.
+* `--backend gui|mayapy` — какая Maya гонит прогоны, по умолчанию `backend` настроек или `gui`.
+  Записи `gui = true` в прогоне mayapy идут в GUI-Maya того же прогона: сначала все прогоны
+  mayapy, затем, когда их Maya закрыты, — GUI-записи. `--jobs` — предел одновременно работающих
+  Maya обоих видов; GUI- и standalone-Maya одного прогона одновременно не работают.
+  `--visible` действует только на GUI-Maya.
 * Строки хода: `maya1 pid <N>: started`, `maya1: ready in <N> s`, `maya1: <прогон>` при взятии
-  прогона.
+  прогона; у standalone-Maya — `mayapy1`. В сводке у каждого прогона — Maya, где он шёл:
+  `maya2`, `mayapy3`; в `--json` — `maya` и `backend`.
 * Каждая Maya идёт с пониженным приоритетом и, если логических CPU больше 8, без первых четырёх.
-  Больше 6 Maya на 8 ядрах почти не ускоряют прогон, а каждая — ~1.8 ГБ; `run` об этом
-  предупреждает.
+  Больше 6 GUI-Maya на 8 ядрах почти не ускоряют прогон, а каждая — ~1.8 ГБ; standalone-Maya
+  легче, но выигрыш от лишних зависит от сценариев и процессора. `run` при `--jobs` больше 6
+  предупреждает: это число Maya одного прогона, слоты машины ограничивают все прогоны вместе.
 * Контроль — `<сценарий> control=<значение>` из таблицы прогонов; он гонит только свою секцию.
   Секция — `<сценарий> section=<имя>`. Другие параметры, контроль или секцию у `all`,
   `scenarios`, `controls` или у нескольких сценариев `run` отклоняет до запуска Maya;
@@ -75,7 +101,7 @@ just maya run check_bake section=film        # одна секция сцена�
   нет настроек, ни одна Maya не поднялась).
 * Упавшая или зависшая дольше таймаута (900 с) Maya проваливает свой прогон — с путём к логу и
   заголовками окон — и выходит из прогона; остальные доделывают очередь. Лог Maya, у которой всё
-  прошло, удаляется.
+  прошло, удаляется; у standalone-Maya это и лог её вывода.
 * Ctrl+C закрывает все Maya прогона: каждая живёт в job object процесса `maya-harness`.
 
 ### Отладка в одной Maya
@@ -84,6 +110,10 @@ just maya run check_bake section=film        # одна секция сцена�
 `maya-harness run --url <адрес> <сценарий> section=<имя>` сколько нужно, в конце
 `maya-harness stop`. Сценарий и пакеты из `reload` перечитываются с диска на каждый прогон;
 `sys_path` и свои плагины Maya — нет: их правка требует нового `start`.
+
+Standalone-Maya — так же: `maya-harness start --backend mayapy`, затем `run --url <адрес>`.
+`run --url` спрашивает саму Maya, standalone ли она: запись `gui = true` в standalone-Maya
+отклоняется до первого прогона, код `2`.
 
 ## Контроль
 
