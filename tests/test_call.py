@@ -70,16 +70,51 @@ def test_execute_marks_the_call_for_the_idle_timer_and_status(monkeypatch: pytes
     assert last_call.stat().st_mtime > NOW - 60 * 60 * 24 * 365
 
 
-def test_execute_watches_a_maya_with_a_pid_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    watches: list[object] = []
-    monkeypatch.setattr(
-        transport, "execute", lambda url, code, timeout, watch=None: watches.append(watch) or transport.Result(True)
-    )
+def test_execute_touches_the_last_call_while_it_waits(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """The idle timer of a standalone Maya runs during the call: a long call is not idleness."""
+    last_call = tmp_path / inmaya.LAST_CALL
+    touched: list[float] = []
+
+    def execute(url: str, code: str, timeout: float, watch: transport.Watch | None = None) -> transport.Result:
+        assert watch is not None
+        for _ in range(2):  # the transport looks every WATCH_EVERY seconds of a long wait
+            os.utime(last_call, (0, 0))
+            watch()
+            touched.append(last_call.stat().st_mtime)
+        return transport.Result(True)
+
+    monkeypatch.setattr(transport, "execute", execute)
     call.Target(URL, tmp_path).execute("1", 1)
+    assert len(touched) == 2 and min(touched) > NOW - 60 * 60 * 24 * 365
+
+
+def test_execute_watches_a_maya_with_a_pid_by_default(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Without a pid, no modal watch; with one, the watcher of the pid; a given watch is called,
+    and its exception cuts the wait short."""
+    watched: list[str] = []
+
+    def execute(url: str, code: str, timeout: float, watch: transport.Watch | None = None) -> transport.Result:
+        assert watch is not None
+        watch()
+        return transport.Result(True)
+
+    def watcher(pid: int, url: str, desktop: object = None) -> transport.Watch:
+        return lambda: watched.append(f"modal {pid}")
+
+    def given() -> None:
+        watched.append("given")
+        raise transport.CallAborted("a dialog")
+
+    monkeypatch.setattr(transport, "execute", execute)
+    monkeypatch.setattr(call, "watcher", watcher)
+    call.Target(URL, tmp_path).execute("1", 1)
+    assert watched == []
     call.Target(URL, tmp_path, 10).execute("1", 1)
-    given = lambda: None  # noqa: E731
-    call.Target(URL, tmp_path, 10).execute("1", 1, given)
-    assert watches[0] is None and callable(watches[1]) and watches[2] is given
+    assert watched == ["modal 10"]
+    with pytest.raises(transport.CallAborted):
+        call.Target(URL, tmp_path, 10).execute("1", 1, given)
+    assert watched == ["modal 10", "given"]
+    assert not (tmp_path / call.IN_CALL).exists()
 
 
 def test_watcher_cuts_a_call_short_only_on_a_modal_dialog(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -344,10 +344,11 @@ def test_run_at_watches_the_maya_of_the_session_at_that_address(
     watched: list[object] = []
 
     def watch() -> None:
-        pass
+        watched.append("modal")
 
-    def execute(url: str, code: str, timeout: float, watch: object = None) -> object:
-        watched.append(watch)
+    def execute(url: str, code: str, timeout: float, watch: Callable[[], None] | None = None) -> object:
+        assert watch is not None
+        watch()
         return transport.Result(True, "", output='{"failures": []}')
 
     monkeypatch.setattr(registry, "running", lambda temp: [target])
@@ -355,4 +356,4 @@ def test_run_at_watches_the_maya_of_the_session_at_that_address(
     monkeypatch.setattr(call, "connect", lambda url, timeout, pid=None, **_: call.Target(url, tmp_path, pid))
     monkeypatch.setattr(transport, "execute", execute)
     assert cli.main(["run", "--url", "http://x", "check_fps"]) == cli.OK
-    assert watched == [watch]
+    assert watched == ["modal"]

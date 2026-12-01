@@ -5,9 +5,11 @@ idle timer and for `status`.
   directory in `inmaya.MARKER`, and the Maya a session started must hold its own one — a port
   another Maya took would run the code there. The marker goes to Maya's main thread like any
   code: a Maya on a modal dialog holds it, and only the watch cuts that wait short.
-* `Target.execute` touches `inmaya.LAST_CALL` before and after the call: the idle timer is on
-  Maya's main thread and is silent while a call runs there, so without the touch after the call
-  a call longer than the TTL would be followed by a quit at once. `IN_CALL` tells `status`,
+* `Target.execute` touches `inmaya.LAST_CALL` before and after the call, and every
+  `transport.WATCH_EVERY` seconds while it waits: the idle timer of a GUI Maya is on its main
+  thread and is silent while a call runs there, but the one of a standalone Maya runs in a thread
+  of its own and sees the age of `LAST_CALL` during the call. Without the touches a call longer
+  than the TTL would be followed by a quit at once. `IN_CALL` tells `status`,
   `stop` and a harness waiting for a slot a running call from idleness: the process that waits
   for it, and since when.
 * The watch of a call into a Maya with a known pid cuts the call short with `CallAborted` when a
@@ -59,13 +61,21 @@ class Target:
         return None if self.pid is None else watcher(self.pid, self.url, self.desktop)
 
     def execute(self, code: str, timeout: float, watch: transport.Watch | None = None) -> transport.Result:
-        """Runs `code` in this Maya, marked as a call; `watch` is `self.watch()` by default."""
+        """Runs `code` in this Maya, marked as a call; `watch` is `self.watch()` by default. While
+        the reply is awaited, `LAST_CALL` is touched before each look of the watch."""
         last_call = self.work / inmaya.LAST_CALL
         in_call = self.work / IN_CALL
+        chosen = self.watch() if watch is None else watch
+
+        def touching() -> None:
+            last_call.touch()
+            if chosen is not None:
+                chosen()
+
         last_call.touch()
         in_call.write_text(json.dumps({"pid": os.getpid(), "since": time.time()}), encoding="utf-8")
         try:
-            return transport.execute(self.url, code, timeout, self.watch() if watch is None else watch)
+            return transport.execute(self.url, code, timeout, touching)
         finally:
             in_call.unlink(missing_ok=True)
             last_call.touch()
