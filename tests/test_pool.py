@@ -5,6 +5,7 @@ import itertools
 import json
 import subprocess
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -136,9 +137,9 @@ def test_a_maya_with_nothing_left_to_run_leaves_before_the_others_end(monkeypatc
 
 
 def test_a_maya_started_when_the_queue_is_empty_is_closed_without_a_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Both workers find the run in the queue; the second Maya is up only after the first took it."""
+    """Both workers find the runs in the queue; the second Maya is up only after the first took both."""
     second_in, taken = threading.Event(), threading.Event()
-    calls = itertools.count()
+    calls, ran = itertools.count(), itertools.count(1)
 
     def start() -> None:
         if next(calls) == 0:
@@ -147,10 +148,11 @@ def test_a_maya_started_when_the_queue_is_empty_is_closed_without_a_wait(monkeyp
             second_in.set()
             taken.wait(5)
 
-    workers, started, _ = fake_pool(monkeypatch, runs=1, count=2, start=start)
+    workers, started, _ = fake_pool(monkeypatch, runs=2, count=2, start=start)
 
     def run_scenario(execute: object, code: str) -> tuple[list[str], str]:
-        taken.set()
+        if next(ran) == 2:
+            taken.set()
         return [], ""
 
     monkeypatch.setattr(pool, "run_scenario", run_scenario)
@@ -328,6 +330,7 @@ def test_run_at_fails_the_run_that_stands_on_a_dialog(
 
     monkeypatch.setattr(call, "watcher", lambda pid, url, desktop=None: watch)
     monkeypatch.setattr(transport, "execute", execute)
+    monkeypatch.setattr(pool, "backend_of", lambda target: "gui")
     out = io.StringIO()
     runs = [Run("check_fps", {}, ""), Run("check_fps", {"x": "1"}, "")]
     outcomes = pool.run_at(call.Target("http://x", tmp_path, 10), runs, ["", ""], out)
@@ -356,4 +359,173 @@ def test_run_at_watches_the_maya_of_the_session_at_that_address(
     monkeypatch.setattr(call, "connect", lambda url, timeout, pid=None, **_: call.Target(url, tmp_path, pid))
     monkeypatch.setattr(transport, "execute", execute)
     assert cli.main(["run", "--url", "http://x", "check_fps"]) == cli.OK
-    assert watched == ["modal"]
+    assert watched == ["modal", "modal"]  # whether it is standalone, then the run
+
+
+class Mayas:
+    """The Mayas a fake pool started: by the backend each was started for, how many ran at once."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.alive = 0
+        self.most = 0
+        self.backends: list[str] = []
+        self.ran: dict[str, str] = {}  # the scenario of a run -> the backend of the Maya it ran in
+
+    def start(self, *_: object, backend: str = "gui", **__: object) -> "BackendSession":
+        with self.lock:
+            self.alive += 1
+            self.most = max(self.most, self.alive)
+            self.backends.append(backend)
+            return BackendSession(self, len(self.backends), backend)
+
+
+class BackendSession(FakeSession):
+    def __init__(self, mayas: Mayas, pid: int, backend: str) -> None:
+        super().__init__(pid, threading.Event())
+        self.mayas = mayas
+        self.backend = backend
+        self.log = None
+
+    def close(self) -> None:
+        if not self.closed:
+            with self.mayas.lock:
+                self.mayas.alive -= 1
+        super().close()
+
+
+MIXED = [
+    Run("check_ui", {}, "", True),
+    Run("check_bake", {}, ""),
+    Run("check_ui", {"section": "menu"}, "", True),
+    Run("check_fps", {}, ""),
+]
+
+
+def mixed_pool(
+    monkeypatch: pytest.MonkeyPatch, count: int, backend: session.Backend = "mayapy", runs: list[Run] = MIXED
+) -> tuple[pool.Pool, Mayas]:
+    mayas = Mayas()
+    workers = pool.Pool(
+        runs,
+        [run.scenario for run in runs],
+        count,
+        session.SessionParams("p", Path("C:/p")),
+        False,
+        Path("C:/temp"),
+        io.StringIO(),
+        backend=backend,
+    )
+
+    def run_scenario(execute: Callable[..., object], code: str) -> tuple[list[str], str]:
+        owner = getattr(execute, "__self__", None)
+        assert isinstance(owner, BackendSession)
+        with mayas.lock:
+            mayas.ran[f"{code} {len(mayas.ran)}"] = owner.backend
+        return [], ""
+
+    monkeypatch.setattr(session, "start", mayas.start)
+    monkeypatch.setattr(pool, "run_scenario", run_scenario)
+    return workers, mayas
+
+
+@pytest.mark.parametrize("count", [1, 2, 6])
+def test_runs_marked_gui_go_to_gui_mayas_and_the_rest_to_mayapy(monkeypatch: pytest.MonkeyPatch, count: int) -> None:
+    """The groups go one after another: never more than `--jobs` Mayas at once, `--jobs 1` too."""
+    workers, mayas = mixed_pool(monkeypatch, count)
+    assert workers.run()
+    assert {code.split()[0]: backend for code, backend in mayas.ran.items()} == {
+        "check_ui": "gui",
+        "check_bake": "mayapy",
+        "check_fps": "mayapy",
+    }
+    assert len(mayas.ran) == 4 and len(workers.outcomes) == 4
+    assert mayas.most <= count and mayas.alive == 0
+    first_gui = mayas.backends.index("gui")
+    assert set(mayas.backends[:first_gui]) == {"mayapy"} and set(mayas.backends[first_gui:]) == {"gui"}
+    assert {(outcome.backend, workers.runs[index].gui) for index, outcome in workers.outcomes.items()} == {
+        ("gui", True),
+        ("mayapy", False),
+    }
+
+
+def test_a_gui_run_takes_every_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The backend of the run is the GUI: one group, no standalone Maya."""
+    workers, mayas = mixed_pool(monkeypatch, 2, backend="gui")
+    assert workers.run()
+    assert set(mayas.backends) == {"gui"}
+
+
+def test_a_group_starts_no_more_mayas_than_its_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A slow start: every worker sees the queue full before the first Maya takes a run."""
+    workers, mayas = mixed_pool(monkeypatch, 6, runs=[*MIXED, Run("check_rig", {}, "")])
+    start = mayas.start
+
+    def slow_start(*args: object, **kwargs: object) -> BackendSession:
+        time.sleep(0.2)
+        return start(*args, **kwargs)
+
+    monkeypatch.setattr(session, "start", slow_start)
+    assert workers.run()
+    assert sorted(mayas.backends) == ["gui", "gui", "mayapy", "mayapy", "mayapy"]
+
+
+def test_an_empty_group_starts_no_maya(monkeypatch: pytest.MonkeyPatch) -> None:
+    workers, mayas = mixed_pool(monkeypatch, 3, runs=[run for run in MIXED if not run.gui])
+    assert workers.run()
+    assert set(mayas.backends) == {"mayapy"}
+
+
+def test_a_group_that_did_not_start_fails_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runs of the GUI group are «not run»: the passed mayapy runs do not hide them."""
+    workers, mayas = mixed_pool(monkeypatch, 2)
+
+    def start(*args: object, backend: str = "gui", **kwargs: object) -> BackendSession:
+        if backend == "gui":
+            raise session.StartError("no Maya at C:/x/maya.exe")
+        return mayas.start(*args, backend=backend, **kwargs)
+
+    monkeypatch.setattr(session, "start", start)
+    assert not workers.run()
+    assert sorted(workers.outcomes) == [1, 3]
+    assert "not run" in workers.out.getvalue()  # type: ignore[attr-defined]
+
+
+def test_the_runs_of_a_group_whose_mayas_did_not_start_go_to_no_other_maya(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No mayapy started: its runs are «not run», not taken by the GUI Mayas of the runs marked `gui`."""
+    workers, mayas = mixed_pool(monkeypatch, 2)
+
+    def start(*args: object, backend: str = "gui", **kwargs: object) -> BackendSession:
+        if backend == "mayapy":
+            raise session.StartError("no mayapy at C:/x/mayapy.exe")
+        return mayas.start(*args, backend=backend, **kwargs)
+
+    monkeypatch.setattr(session, "start", start)
+    assert not workers.run()
+    assert {code.split()[0] for code in mayas.ran} == {"check_ui"}
+    assert sorted(workers.outcomes) == [0, 2]
+
+
+def test_run_at_refuses_a_gui_run_in_a_standalone_maya(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], project: Path, tmp_path: Path
+) -> None:
+    """Maya itself tells it is standalone: no scenario is sent."""
+    table = project / "checks" / "runs.toml"
+    table.write_text(table.read_text(encoding="utf-8") + '\n[[run]]\nscenario = "check_ui"\ngui = true\n', "utf-8")
+    (project / "checks" / "check_ui.py").write_text("def run(**params): ...\n", encoding="utf-8")
+    sent: list[str] = []
+
+    def execute(url: str, code: str, timeout: float, watch: object = None) -> transport.Result:
+        sent.append(code)
+        return transport.Result(True, "", output="true")
+
+    monkeypatch.setattr(registry, "running", lambda temp: [])
+    monkeypatch.setattr(call, "connect", lambda url, timeout, **_: call.Target(url, tmp_path))
+    monkeypatch.setattr(transport, "execute", execute)
+    assert cli.main(["run", "--url", "http://x", "check_fps", "check_ui"]) == cli.NOT_RUN
+    assert sent == [pool.BATCH_CODE]
+    assert "http://x is a standalone Maya; these runs need a GUI one: check_ui" in capsys.readouterr().err
+    sent.clear()
+    assert cli.main(["run", "--url", "http://x", "check_fps"]) == cli.FAILED  # the fake reports no failures list
+    assert sent[0] == pool.BATCH_CODE and len(sent) == 2
+    assert "mayapy0" in capsys.readouterr().out

@@ -6,6 +6,11 @@ timeout, a reset, an unreadable reply) is 1: the code may have run; a refused co
 A call cut short because Maya shows a modal dialog is 1 once the code went to Maya, and 2 when
 the connection (its handshake and marker) was cut short.
 `--json` prints one JSON line on stdout and nothing else there.
+
+`start` and `run` start the Maya of `--backend`: the GUI one or the standalone one of `mayapy`;
+by default the `backend` of `[tool.maya_harness.scenarios]`, else `gui`. `start --visible`
+without `--backend` is a GUI Maya: a standalone one has no windows to look at. `exec`, `stop`
+and `run --url` take the Maya that is there, of either kind.
 """
 
 from __future__ import annotations
@@ -49,6 +54,11 @@ def call_seconds(text: str) -> float:
     return value
 
 
+BACKEND: dict[str, Any] = {
+    "choices": config.BACKENDS,
+    "help": "the GUI Maya or the standalone one (mayapy); the backend of the project's scenarios by default",
+}
+
 # Not --timeout: this is the wait for a slot, not the time of a call.
 SLOT_WAIT: dict[str, Any] = {
     "type": seconds,
@@ -79,6 +89,7 @@ def parser() -> argparse.ArgumentParser:
         help=f"Maya quits after this many idle minutes, {DEFAULT_TTL} by default; 0 for never",
     )
     start.add_argument("--slot-wait", **SLOT_WAIT)
+    start.add_argument("--backend", **BACKEND)
 
     stop = commands.add_parser("stop", help="kill a Maya; by default the latest one of this project")
     which = stop.add_mutually_exclusive_group()
@@ -116,10 +127,11 @@ def parser() -> argparse.ArgumentParser:
         "--jobs",
         type=int,
         default=pool.JOBS,
-        help=f"Mayas at once, {pool.JOBS} by default; one with --visible",
+        help=f"Mayas of this run at once, {pool.JOBS} by default; one with --visible",
     )
+    checks.add_argument("--backend", **BACKEND)
     checks.add_argument("--url", help="run in this Maya, which `start` left running")
-    checks.add_argument("--visible", action="store_true", help="start the Maya on the usual desktop")
+    checks.add_argument("--visible", action="store_true", help="start the GUI Maya on the usual desktop")
     checks.add_argument("--slot-wait", **SLOT_WAIT)
     checks.add_argument("--json", action="store_true", help="the summary as one JSON line; the reports go to stderr")
 
@@ -154,17 +166,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
 
 
+def backend_of(args: argparse.Namespace, project: config.Config) -> session.Backend:
+    """`--backend`, else the backend of the project's scenarios, else `gui`."""
+    if args.backend:
+        return args.backend  # type: ignore[no-any-return]
+    return project.scenarios.backend if project.scenarios else "gui"
+
+
 def start(args: argparse.Namespace) -> int:
     project = config.load(Path.cwd())
     if args.ttl < 0:
         raise NotRun("--ttl takes 0 or more minutes")
+    if args.visible and args.backend == "mayapy":
+        raise NotRun("--visible: a standalone Maya has no windows; --backend gui")
+    backend = "gui" if args.visible else backend_of(args, project)
     params = project.params()
     with session.start(
-        params, visible=args.visible, ttl=args.ttl, command="start", temp=temp_dir(), slot_wait=args.slot_wait
+        params,
+        visible=args.visible,
+        ttl=args.ttl,
+        command="start",
+        temp=temp_dir(),
+        slot_wait=args.slot_wait,
+        backend=backend,
     ) as running:
         running.wait()
         running.release()
-    print(f"Maya {running.pid} of {project.project} is running at {running.url}")
+    kind = " (mayapy)" if backend == "mayapy" else ""
+    print(f"Maya {running.pid}{kind} of {project.project} is running at {running.url}")
     return OK
 
 
@@ -248,11 +277,9 @@ def run_scenarios(args: argparse.Namespace) -> int:
     scenarios.refuse_unknown(runs, project.scenarios)
     if args.jobs < 1:
         raise NotRun("--jobs takes 1 or more")
+    backend = backend_of(args, project)
     if args.jobs > pool.MAX_JOBS:
-        print(
-            f"--jobs {args.jobs}: more than {pool.MAX_JOBS} Mayas gain little on 8 cores and take ~1.8 GB each.",
-            file=sys.stderr,
-        )
+        print(jobs_warning(args.jobs, backend), file=sys.stderr)
     codes = [scenarios.code_of(item, project.scenarios.dir, project.reload) for item in runs]
     out = sys.stderr if args.json else sys.stdout
     if args.url:
@@ -261,13 +288,25 @@ def run_scenarios(args: argparse.Namespace) -> int:
         outcomes = pool.run_at(target, runs, codes, out)
     else:
         count = 1 if args.visible else max(1, min(args.jobs, len(runs)))
-        ran = pool.run_in_pool(project, runs, codes, count, args.visible, temp_dir(), out, args.slot_wait)
+        ran = pool.run_in_pool(project, runs, codes, count, args.visible, temp_dir(), out, args.slot_wait, backend)
         if not ran.ready:
             raise NotRun("no Maya started; see the errors above")
         outcomes = ran.outcomes
     if args.json:
         print(json.dumps(scenarios.summary(runs, outcomes), ensure_ascii=False))
     return OK if scenarios.passed(runs, outcomes) else FAILED
+
+
+def jobs_warning(jobs: int, backend: session.Backend) -> str:
+    """`--jobs` is the Mayas of this run at once; the slots of the machine limit every run together."""
+    if backend == "gui":
+        gain = "GUI Mayas gain little past 6 on 8 cores and take ~1.8 GB each"
+    else:
+        gain = "standalone Mayas take less memory, what they gain depends on the scenarios and the CPU"
+    return (
+        f"--jobs {jobs}: more than {pool.MAX_JOBS} Mayas of this run at once; {gain}. The slots of this "
+        f"machine ({slots.VARIABLE}, {slots.MAYAPY_VARIABLE}) still limit the Mayas of every run together."
+    )
 
 
 def stop(args: argparse.Namespace) -> int:
@@ -318,7 +357,7 @@ def status(args: argparse.Namespace) -> int:
         print("no running Maya of maya_harness")
     for row in rows:
         print(
-            f"{row['project']:<20} pid {row['pid']:<6} {row['url']:<28} "
+            f"{row['project']:<20} {row['backend']:<6} pid {row['pid']:<6} {row['url']:<28} "
             f"age {row['age'] // 60} min, ttl {row['ttl']} min  {row['project_root']}  {activity(row)}"
         )
     taken = slots.holders()

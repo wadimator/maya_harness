@@ -1,5 +1,6 @@
 """What `run` runs and whether a run passed."""
 
+import io
 from pathlib import Path
 
 import pytest
@@ -145,3 +146,50 @@ def test_load_runs_refuses_a_run_that_is_not_a_table(tmp_path: Path) -> None:
     table.write_text('run = ["check_fps"]\n', encoding="utf-8")
     with pytest.raises(scenarios.Refused, match=r"a run is a \[\[run\]\] table"):
         scenarios.load_runs(table)
+
+
+def test_load_runs_reads_the_gui_mark(project: Path) -> None:
+    table = project / "checks" / "runs.toml"
+    text = table.read_text(encoding="utf-8").replace('scenario = "check_fps"\n', 'scenario = "check_fps"\ngui = true\n')
+    table.write_text(text, encoding="utf-8")
+    runs = scenarios.load_runs(table)
+    assert [run.gui for run in runs] == [False, False, True]
+    assert runs[2] == Run("check_fps", {}, "", True)
+
+
+@pytest.mark.parametrize(
+    ("entry", "refusal"),
+    [
+        ('scenario = "check_ui"\ngui = "yes"', "gui must be true or false"),
+        ('scenario = "check_bake"\ncontrol = "other"\nexpect = "x"\ngui = true', "gui is a mark of the scenario"),
+    ],
+)
+def test_load_runs_refuses_a_wrong_gui_mark(project: Path, entry: str, refusal: str) -> None:
+    """The mark is a scenario's: a control of a GUI scenario runs in the GUI too."""
+    table = project / "checks" / "runs.toml"
+    table.write_text(f"{table.read_text(encoding='utf-8')}\n[[run]]\n{entry}\n", encoding="utf-8")
+    with pytest.raises(scenarios.Refused, match=refusal):
+        scenarios.load_runs(table)
+
+
+def test_parse_takes_the_gui_mark_of_a_named_scenario() -> None:
+    table = [Run("check_ui", {}, "", True), Run("check_ui", {"control": "x"}, "ui.window", True), *ALL]
+    assert scenarios.parse(["check_ui"], table) == [Run("check_ui", {}, "", True)]
+    assert scenarios.parse(["check_ui", "section=menu"], table) == [Run("check_ui", {"section": "menu"}, "", True)]
+    assert scenarios.parse(["check_ui", "control=x"], table) == [Run("check_ui", {"control": "x"}, "ui.window", True)]
+    assert scenarios.parse(["check_fps"], table) == [Run("check_fps", {}, "")]
+
+
+def test_the_summary_names_the_maya_with_its_backend() -> None:
+    runs = [Run("check_fps", {}, ""), Run("check_ui", {}, "", True), Run("check_bake", {}, "")]
+    outcomes = {
+        0: scenarios.Outcome(1.0, True, "ok", 3, "mayapy"),
+        1: scenarios.Outcome(2.0, True, "ok", 1, "gui"),
+        2: scenarios.Outcome(3.0, True, "ok", 2),
+    }
+    out = io.StringIO()
+    assert scenarios.print_summary(runs, outcomes, out)
+    lines = out.getvalue().splitlines()[1:]
+    assert [line.split()[1] for line in lines] == ["mayapy3", "maya1", "maya2"]
+    rows = scenarios.summary(runs, outcomes)["runs"]
+    assert [(row["maya"], row["backend"]) for row in rows] == [(3, "mayapy"), (1, "gui"), (2, "gui")]

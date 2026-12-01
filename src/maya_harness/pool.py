@@ -10,6 +10,17 @@
   the end: a worker that cannot start its Maya yet (every slot of the machine is taken, see
   `slots`) holds up no other, and a Maya with nothing left to run holds nothing up to the end of
   the run. A worker that waits for a slot gives up once no run is left or the run is stopped.
+* Two kinds of Maya in one run: the backend of the run (`gui` or `mayapy`) and the GUI Maya for
+  the runs of a scenario marked `gui` (`scenarios`). The runs are grouped by the Maya they need,
+  and the groups go one after another through the same pool: every Maya of a group is closed
+  before the next group starts. So `--jobs` stays the limit of the Mayas at once, `--jobs 1` and
+  `--visible` too; the price is that a GUI Maya and a standalone one never run at once. The
+  workers are `maya<N>` and `mayapy<N>`; the summary, the outcomes and the exit code are one.
+* The log of a standalone Maya stays when its run failed or it did not start, like the dcc-mcp
+  logs; the one of a Maya whose runs passed is removed.
+* `run_at` asks the Maya at `--url` itself whether it is standalone (`cmds.about(batch=True)`),
+  not its `state.json`: the address may be no session of this harness. A run marked `gui` is
+  refused there before any run starts.
 * Mayas at once: on 8 cores / 16 threads a Maya of a scenario takes ~1.2 cores: 6 Mayas run
   `all` in 494 s against 791 s for 3, 8 Mayas in 475 s (2026-11).
 """
@@ -25,12 +36,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TextIO
 
-from . import call, config, session, transport
+from . import call, config, scenarios, session, transport
 from .scenarios import Outcome, Run, label_of, print_summary, verdict
 
 JOBS = 6
 MAX_JOBS = 6
 TIMEOUT = 900  # seconds per scenario: a run may reopen scenes with heavy rigs
+BATCH_TIMEOUT = 60  # seconds for a Maya at --url to tell whether it is standalone
+BATCH_CODE = "import json\nimport maya.cmds\njson.dumps(maya.cmds.about(batch=True))"
 
 
 def run_scenario(execute: Callable[[str, float], transport.Result], code: str) -> tuple[list[str] | None, str]:
@@ -54,9 +67,22 @@ def run_scenario(execute: Callable[[str, float], transport.Result], code: str) -
     return list(report["failures"]), "\n".join(output)
 
 
+def backend_of(target: call.Target) -> session.Backend:
+    """`mayapy` for a standalone Maya, else `gui`: as Maya itself tells."""
+    result = target.execute(BATCH_CODE, BATCH_TIMEOUT)
+    if not result.success:
+        raise transport.TransportError(f"{target.url} did not tell whether it is standalone: {result.error}")
+    return "mayapy" if result.value() is True else "gui"
+
+
 def run_at(target: call.Target, runs: list[Run], codes: list[str], out: TextIO) -> dict[int, Outcome]:
     """The runs one after another in the Maya `target`, a session `start` left running; the summary is printed
-    even when a run is cut short. A call Maya does not answer fails its run, and the runs after it are «not run»."""
+    even when a run is cut short. A call Maya does not answer fails its run, and the runs after it are «not run».
+    A run marked `gui` is refused in a standalone Maya before any run."""
+    backend = backend_of(target)
+    gui = [label_of(run) for run in runs if run.gui]
+    if backend == "mayapy" and gui:
+        raise scenarios.Refused(f"{target.url} is a standalone Maya; these runs need a GUI one: {', '.join(gui)}")
     outcomes: dict[int, Outcome] = {}
     try:
         for index, (run, code) in enumerate(zip(runs, codes, strict=True)):
@@ -67,18 +93,18 @@ def run_at(target: call.Target, runs: list[Run], codes: list[str], out: TextIO) 
             # Maya is gone, busy or on a dialog: the runs after it wait
             except (OSError, transport.TransportError) as error:
                 text = f"FAIL: no reply from {target.url} — {type(error).__name__}: {error}"
-                outcomes[index] = Outcome(time.monotonic() - start, False, text, 0)
+                outcomes[index] = Outcome(time.monotonic() - start, False, text, 0, backend)
                 break
             print(output, file=out, flush=True)
-            outcomes[index] = Outcome(time.monotonic() - start, *verdict(run.expected, failures), 0)
+            outcomes[index] = Outcome(time.monotonic() - start, *verdict(run.expected, failures), 0, backend)
     finally:
         print_summary(runs, outcomes, out)
     return outcomes
 
 
 class Pool:
-    """`count` worker threads; each starts a Maya of its own while runs are left, waits for it and takes
-    runs from one queue in their order.
+    """`count` worker threads for each group of runs (see `groups`); each starts a Maya of its own
+    while runs of its group are left, waits for it and takes runs from one queue in their order.
 
     A Maya leaves as soon as the queue is empty, or when it crashes or times out: it fails its run, and the
     others take the rest of the queue. A stop (Ctrl+C) lets no worker take another run."""
@@ -93,6 +119,7 @@ class Pool:
         temp: Path,
         out: TextIO,
         slot_wait: float | None = None,
+        backend: session.Backend = "gui",
     ) -> None:
         self.runs = runs
         self.codes = codes
@@ -102,25 +129,44 @@ class Pool:
         self.temp = temp
         self.out = out
         self.slot_wait = slot_wait
+        self.backend = backend
         self.queue: queue.Queue[int] = queue.Queue()
-        for index in range(len(runs)):
-            self.queue.put(index)
         self.outcomes: dict[int, Outcome] = {}
         self.stop = threading.Event()
         self.lock = threading.Lock()
-        # By the number of the worker: the workers start their Mayas in any order.
-        self.sessions: dict[int, session.Session] = {}
-        self.ready: set[int] = set()  # the numbers of the workers whose Maya started and connected
+        # By the backend and the number of the worker, as in `Outcome`: the workers start their Mayas in any order.
+        self.sessions: dict[tuple[str, int], session.Session] = {}
+        self.ready: set[tuple[str, int]] = set()  # the workers whose Maya started and connected
+
+    def groups(self) -> list[tuple[session.Backend, list[int]]]:
+        """The indices of the runs by the Maya they need: those of the backend of the run, then the
+        ones marked `gui`; a group with no runs is left out."""
+        apart = [index for index, run in enumerate(self.runs) if run.gui and self.backend != "gui"]
+        own = [index for index in range(len(self.runs)) if index not in apart]
+        found: list[tuple[session.Backend, list[int]]] = [(self.backend, own), ("gui", apart)]
+        return [(backend, indices) for backend, indices in found if indices]
 
     def run(self) -> bool:
-        workers = [threading.Thread(target=self.work, args=(number,), daemon=True) for number in range(self.count)]
-        for worker in workers:
-            worker.start()
         try:
-            # join with a timeout: a plain join holds Ctrl+C until the worker ends.
-            while any(worker.is_alive() for worker in workers):
+            for backend, indices in self.groups():
+                if self.stop.is_set():
+                    break
+                for index in indices:
+                    self.queue.put(index)
+                # No more Mayas than the runs of the group: a Maya started for nothing costs its whole start.
+                workers = [
+                    threading.Thread(target=self.work, args=(number, backend), daemon=True)
+                    for number in range(min(self.count, len(indices)))
+                ]
                 for worker in workers:
-                    worker.join(0.2)
+                    worker.start()
+                # join with a timeout: a plain join holds Ctrl+C until the worker ends.
+                while any(worker.is_alive() for worker in workers):
+                    for worker in workers:
+                        worker.join(0.2)
+                # The runs no Maya of the group got to stay «not run»: a Maya of the next group is of another kind.
+                while not self.queue.empty():
+                    self.queue.get_nowait()
         except KeyboardInterrupt:
             self.stop.set()
             with self.lock:
@@ -133,20 +179,26 @@ class Pool:
                 result = print_summary(self.runs, self.outcomes, self.out)
         return result
 
-    def work(self, number: int) -> None:
-        name = f"maya{number + 1}"
+    def work(self, number: int, backend: session.Backend = "gui") -> None:
+        key = (backend, number + 1)
+        name = scenarios.maya_name(*key)
         if self.queue.empty():
             return
         try:
             started = session.start(
-                self.params, visible=self.visible, temp=self.temp, slot_wait=self.slot_wait, slot_unneeded=self.done
+                self.params,
+                visible=self.visible and backend == "gui",
+                temp=self.temp,
+                slot_wait=self.slot_wait,
+                slot_unneeded=self.done,
+                backend=backend,
             )
         except (session.StartError, OSError) as error:
             if not self.done():
                 self.say(f"{name}: {error}", sys.stderr)
             return
         with self.lock:
-            self.sessions[number] = started
+            self.sessions[key] = started
         try:
             self.say(f"{name} pid {started.pid}: started", self.out)
             # The queue may have emptied, or the run been stopped, while this Maya started: no wait
@@ -161,13 +213,15 @@ class Pool:
                     self.say(f"{name}: {error}", sys.stderr)
                 return
             with self.lock:
-                self.ready.add(number)
+                self.ready.add(key)
             self.say(f"{name}: ready in {time.monotonic() - begin:.0f} s", self.out)
-            self.take_runs(number, name, started)
+            self.take_runs(key, started)
         finally:
             started.close()  # at once: a Maya that leaves holds nothing up to the end of the run
 
-    def take_runs(self, number: int, name: str, started: session.Session) -> None:
+    def take_runs(self, key: tuple[session.Backend, int], started: session.Session) -> None:
+        name = scenarios.maya_name(*key)
+        backend, number = key
         while not self.stop.is_set():
             try:
                 index = self.queue.get_nowait()
@@ -184,13 +238,15 @@ class Pool:
                 if self.stop.is_set():  # the harness closed it: the summary is out already, the run is «not run»
                     return
                 logs = [str(log) for log in transport.server_logs(started.pid)]
+                if started.log:
+                    logs.append(str(started.log))
                 text = (
                     f"FAIL: Maya {started.pid} lost — {type(error).__name__}: {error}; its windows "
                     f"{started.maya.window_titles()}; its logs {logs}"
                 )
-                self.finish(index, name, Outcome(time.monotonic() - start, False, text, number + 1), "")
+                self.finish(index, name, Outcome(time.monotonic() - start, False, text, number, backend), "")
                 return
-            outcome = Outcome(time.monotonic() - start, *verdict(run.expected, failures), number + 1)
+            outcome = Outcome(time.monotonic() - start, *verdict(run.expected, failures), number, backend)
             self.finish(index, name, outcome, output)
 
     def done(self) -> bool:
@@ -226,9 +282,11 @@ def run_in_pool(
     temp: Path,
     out: TextIO,
     slot_wait: float | None = None,
+    backend: session.Backend = "gui",
 ) -> Pool:
-    """Runs `runs` in up to `count` Mayas; each is closed when it leaves, any left at the end too."""
-    pool = Pool(runs, codes, count, project.params(), visible, temp, out, slot_wait)
+    """Runs `runs` in up to `count` Mayas at once, of `backend` and GUI ones for the runs marked
+    `gui`; each is closed when it leaves, any left at the end too."""
+    pool = Pool(runs, codes, count, project.params(), visible, temp, out, slot_wait, backend)
     try:
         pool.run()
     finally:  # Ctrl+C, an error: the workers are daemons and may still hold their Mayas
@@ -236,9 +294,9 @@ def run_in_pool(
             left = list(pool.sessions.values())
         for started in left:
             started.close()
-    failed = {outcome.maya for outcome in pool.outcomes.values() if not outcome.ok}
-    for number, started in pool.sessions.items():  # the log of a Maya whose run failed stays
-        if number + 1 not in failed and number in pool.ready:
-            for log in transport.server_logs(started.pid):
+    failed = {(outcome.backend, outcome.maya) for outcome in pool.outcomes.values() if not outcome.ok}
+    for key, started in pool.sessions.items():  # the logs of a Maya whose run failed stay
+        if key not in failed and key in pool.ready:
+            for log in [*transport.server_logs(started.pid), *([started.log] if started.log else [])]:
                 log.unlink(missing_ok=True)
     return pool

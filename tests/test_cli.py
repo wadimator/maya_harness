@@ -370,3 +370,165 @@ def test_exec_waits_its_timeout_and_shows_signs_of_life(
     out, err = capsys.readouterr()
     assert json.loads(out)["output"] == "2"
     assert err == f"waiting for Maya 10: {cli.HEARTBEAT} s, windows [untitled - Autodesk MAYA]\n"
+
+
+def test_run_and_start_take_a_backend() -> None:
+    assert cli.parser().parse_args(["start", "--backend", "mayapy"]).backend == "mayapy"
+    assert cli.parser().parse_args(["run", "all", "--backend", "gui"]).backend == "gui"
+    assert cli.parser().parse_args(["start"]).backend is None
+    with pytest.raises(SystemExit):
+        cli.parser().parse_args(["start", "--backend", "py"])
+
+
+class Started:
+    """What `session.start` was asked for, and a session that starts and is released at once."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def __call__(self, params: session.SessionParams, **options: object) -> "Started":
+        self.calls.append({"root": params.project_root, **options})
+        self.pid, self.url = 4242, "http://127.0.0.1:5/mcp"
+        return self
+
+    def __enter__(self) -> "Started":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        pass
+
+    def wait(self) -> None:
+        pass
+
+    def release(self) -> None:
+        pass
+
+
+def project_root(path: Path, backend: str = "") -> Path:
+    """A project named `plugin`; with `backend`, it has scenarios of that backend."""
+    path.mkdir(parents=True)
+    text = '[project]\nname = "plugin"\n'
+    if backend:
+        text += f'[tool.maya_harness.scenarios]\ndir = "c"\nruns = "c/r.toml"\nbackend = "{backend}"\n'
+    (path / "pyproject.toml").write_text(text, encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("backend", "argv", "chosen"),
+    [
+        ("", ["start"], "gui"),
+        ("mayapy", ["start"], "mayapy"),
+        ("mayapy", ["start", "--backend", "gui"], "gui"),
+        ("", ["start", "--backend", "mayapy"], "mayapy"),
+        ("mayapy", ["start", "--visible"], "gui"),
+    ],
+)
+def test_start_takes_the_backend_of_the_flag_then_of_the_project(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    backend: str,
+    argv: list[str],
+    chosen: str,
+) -> None:
+    started = Started()
+    monkeypatch.setattr(session, "start", started)
+    monkeypatch.chdir(project_root(tmp_path / "plugin", backend))
+    assert cli.main(argv) == cli.OK
+    assert started.calls[0]["backend"] == chosen
+    kind = " (mayapy)" if chosen == "mayapy" else ""
+    assert capsys.readouterr().out == f"Maya 4242{kind} of plugin is running at http://127.0.0.1:5/mcp\n"
+
+
+def test_a_visible_standalone_maya_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(session, "start", lambda *_, **__: pytest.fail("Maya started"))
+    monkeypatch.chdir(project_root(tmp_path / "plugin"))
+    assert cli.main(["start", "--backend", "mayapy", "--visible"]) == cli.NOT_RUN
+    assert "a standalone Maya has no windows" in capsys.readouterr().err
+
+
+def test_a_project_without_scenarios_starts_runs_code_in_and_stops_its_own_standalone_maya(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A clone and its worktree, one project name: each finds its own session, by its root."""
+    from maya_harness import process
+
+    clone, worktree = project_root(tmp_path / "plugin"), project_root(tmp_path / "wt" / "plugin")
+    started = Started()
+    monkeypatch.setattr(session, "start", started)
+    sessions = []
+    for number, root in enumerate((clone, worktree), 1):
+        monkeypatch.chdir(root)
+        assert cli.main(["start", "--backend", "mayapy"]) == cli.OK
+        assert started.calls[-1]["root"] == root.resolve()
+        state = State("plugin", str(root.resolve()), number, f"http://127.0.0.1:{number}/mcp", number, 60, 1, "mayapy")
+        sessions.append(Record(tmp_path / f"s{number}", state))
+        sessions[-1].work.mkdir(parents=True)
+    (clone / "probe.py").write_text("1", encoding="utf-8")
+    called: list[str] = []
+
+    def execute(url: str, code: str, timeout: float, watch: object = None) -> transport.Result:
+        called.append(url)
+        return transport.Result(True, output="1")
+
+    monkeypatch.setattr(registry, "running", lambda temp: sessions)
+    monkeypatch.setattr(call, "connect", lambda url, timeout, **_: call.Target(url, tmp_path / "s1" / "work"))
+    monkeypatch.setattr(transport, "execute", execute)
+    monkeypatch.setattr(process, "window_titles", lambda pid: [])
+    monkeypatch.setattr(process, "kill_maya", lambda pid, created: True)
+    monkeypatch.chdir(clone)
+    assert cli.main(["exec", "-f", "probe.py", "--json"]) == cli.OK
+    assert called == ["http://127.0.0.1:1/mcp"]
+    capsys.readouterr()
+    assert cli.main(["stop"]) == cli.OK
+    assert "Maya 1: killed" in capsys.readouterr().out
+    assert not sessions[0].root.exists() and sessions[1].root.is_dir()
+
+
+def test_status_shows_the_backend(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from maya_harness import process
+
+    item = Record(tmp_path, State("p", str(tmp_path), 10, "http://127.0.0.1:1/mcp", time.time(), 0, 1, "mayapy"))
+    monkeypatch.setattr(registry, "running", lambda temp: [item])
+    monkeypatch.setattr(process, "window_titles", lambda pid: [])
+    assert cli.main(["status"]) == cli.OK
+    assert "p                    mayapy pid 10" in capsys.readouterr().out
+    assert cli.main(["status", "--json"]) == cli.OK
+    assert json.loads(capsys.readouterr().out)[0]["backend"] == "mayapy"
+
+
+@pytest.mark.parametrize(("backend", "gain"), [("gui", "~1.8 GB each"), ("mayapy", "take less memory")])
+def test_more_jobs_warn_and_tell_the_run_from_the_slots(backend: str, gain: str) -> None:
+    from maya_harness import slots
+
+    text = cli.jobs_warning(9, backend)  # type: ignore[arg-type]
+    assert gain in text and slots.MAYAPY_VARIABLE in text and "of this run at once" in text
+    assert ("1.8 GB" in text) == (backend == "gui")
+
+
+@pytest.mark.parametrize(
+    ("setting", "argv", "chosen"),
+    [("", [], "gui"), ('backend = "mayapy"\n', [], "mayapy"), ('backend = "mayapy"\n', ["--backend", "gui"], "gui")],
+)
+def test_run_takes_the_backend_of_the_flag_then_of_the_project(
+    monkeypatch: pytest.MonkeyPatch, project: Path, setting: str, argv: list[str], chosen: str
+) -> None:
+    """`--jobs 9` is no error: the slots of the machine still limit the Mayas."""
+    from maya_harness import pool
+
+    pyproject = project / "pyproject.toml"
+    pyproject.write_text(pyproject.read_text(encoding="utf-8") + setting, encoding="utf-8")
+    asked: list[object] = []
+
+    def run_in_pool(*args: object) -> object:
+        asked.append(args[-1])
+        return type("Ran", (), {"ready": {1}, "outcomes": {}})()
+
+    monkeypatch.setattr(pool, "run_in_pool", run_in_pool)
+    assert cli.main(["run", "all", "--jobs", "9", *argv]) == cli.FAILED  # no outcomes: «not run»
+    assert asked == [chosen]

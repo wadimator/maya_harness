@@ -9,9 +9,10 @@ plugins = ["fbxmaya"]           # Maya plugins loaded on startup, before dcc-mcp
 plug_in_path = ["maya_plugins"] # MAYA_PLUG_IN_PATH, relative to the project root
 reload = ["UE_exporter"]        # top packages dropped from sys.modules by `exec --reload`
 
-[tool.maya_harness.scenarios]   # for `run`; both keys are needed
+[tool.maya_harness.scenarios]   # for `run`; dir and runs are needed
 dir = "dev_tools/maya_checks"   # the check_*.py scenarios; first on Maya's sys.path at a run
 runs = "dev_tools/maya_checks/runs.toml"  # what `run all` runs: see run.py
+backend = "mayapy"              # the Maya of `run` and `start`: "gui" (by default) or "mayapy"
 ```
 
 Without a `pyproject.toml` the project is the directory itself, with nothing to add to Maya.
@@ -24,10 +25,12 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from .session import SessionParams
+from .session import Backend, SessionParams
 
 KNOWN = ("project", "sys_path", "plugins", "plug_in_path", "reload", "scenarios")
-SCENARIO_KEYS = ("dir", "runs")
+SCENARIO_KEYS = ("dir", "runs")  # needed
+SCENARIO_OPTIONS = ("backend",)
+BACKENDS = ("gui", "mayapy")
 
 
 class ConfigError(ValueError):
@@ -36,10 +39,12 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True)
 class Scenarios:
-    """`[tool.maya_harness.scenarios]`: the directory of the scenarios and the table of the runs."""
+    """`[tool.maya_harness.scenarios]`: the directory of the scenarios, the table of the runs and
+    the Maya they run in."""
 
     dir: Path
     runs: Path
+    backend: Backend = "gui"
 
 
 @dataclass(frozen=True)
@@ -75,11 +80,21 @@ def _scenarios(section: dict[str, object], root: Path, pyproject: Path) -> Scena
     value = section.get("scenarios")
     if value is None:
         return None
-    if not isinstance(value, dict) or sorted(value) != sorted(SCENARIO_KEYS):
-        raise ConfigError(f"{pyproject}: [tool.maya_harness.scenarios] takes exactly {', '.join(SCENARIO_KEYS)}")
+    if (
+        not isinstance(value, dict)
+        or not set(SCENARIO_KEYS) <= set(value)
+        or not set(value) <= {*SCENARIO_KEYS, *SCENARIO_OPTIONS}
+    ):
+        raise ConfigError(
+            f"{pyproject}: [tool.maya_harness.scenarios] takes {', '.join(SCENARIO_KEYS)}, "
+            f"and {', '.join(SCENARIO_OPTIONS)} if wanted"
+        )
     if not all(isinstance(value[key], str) for key in SCENARIO_KEYS):
         raise ConfigError(f"{pyproject}: [tool.maya_harness.scenarios] {', '.join(SCENARIO_KEYS)} must be strings")
-    return Scenarios(dir=(root / value["dir"]).resolve(), runs=(root / value["runs"]).resolve())
+    backend = value.get("backend", "gui")
+    if backend not in BACKENDS:
+        raise ConfigError(f"{pyproject}: [tool.maya_harness.scenarios].backend is one of {', '.join(BACKENDS)}")
+    return Scenarios(dir=(root / value["dir"]).resolve(), runs=(root / value["runs"]).resolve(), backend=backend)
 
 
 def load(start: Path) -> Config:
