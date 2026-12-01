@@ -4,6 +4,7 @@ import subprocess
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -12,6 +13,45 @@ from maya_harness.process import affinity_mask, environment_block
 
 CREATE_NO_WINDOW = 0x08000000
 PROCESS_ALL_ACCESS = 0x1FFFFF
+
+
+class FakeKernel32:
+    """`win32.kernel32` for a `MayaProcess` that starts nothing: records `CreateProcessW`."""
+
+    def __init__(self) -> None:
+        self.created: dict[str, object] = {}
+
+    def CreateJobObjectW(self, *args: object) -> int:
+        return 1
+
+    def SetInformationJobObject(self, *args: object) -> int:
+        return 1
+
+    def CreateProcessW(self, application: object, command: Any, *args: Any) -> int:
+        self.created.update(command=command.value, flags=args[3])
+        return 1
+
+    def AssignProcessToJobObject(self, *args: object) -> int:
+        return 1
+
+    def ResumeThread(self, *args: object) -> int:
+        return 1
+
+    def CloseHandle(self, *args: object) -> int:
+        return 1
+
+
+def test_maya_process_starts_the_given_command_without_a_console_of_the_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A console Maya sharing the runner's console dies with Ctrl+C there: `CREATE_NO_WINDOW`."""
+    kernel32 = FakeKernel32()
+    monkeypatch.setattr(win32, "kernel32", kernel32)
+    monkeypatch.setattr(win32, "creation_time", lambda handle: 7)
+    command = [r"C:\Program Files\Autodesk\Maya2025in\mayapy.exe", "-c", "print(1)"]
+    process.MayaProcess(command, {"A": "1"}, visible=True)
+    assert kernel32.created["command"] == subprocess.list2cmdline(command)
+    assert kernel32.created["flags"] & CREATE_NO_WINDOW
 
 
 def test_affinity_spares_the_first_cpus_above_eight() -> None:
@@ -31,6 +71,7 @@ def test_environment_block_is_sorted_and_double_terminated() -> None:
 def test_is_our_maya_needs_the_image_and_the_creation_time() -> None:
     assert process.is_our_maya("C:/Autodesk/Maya2025/bin/maya.exe", 5, 5)
     assert process.is_our_maya("C:/Autodesk/Maya2025/bin/MAYA.EXE", 5, 5)
+    assert process.is_our_maya(r"C:\x\mayapy.exe", 5, 5)
     assert not process.is_our_maya("C:/Python/python.exe", 5, 5)
     assert not process.is_our_maya("C:/Autodesk/Maya2025/bin/maya.exe", 6, 5)
 
@@ -82,8 +123,8 @@ sys.stdin.readline()
 
 
 def test_a_released_maya_takes_what_it_started_along_when_killed(stub: Callable[..., subprocess.Popen[str]]) -> None:
-    """The license agents of a real Maya stand in a grandchild here. A `MayaProcess` runs only
-    maya.exe (`-hideConsole`), so the stub is put in a job of its own the way `MayaProcess` does."""
+    """The license agents of a real Maya stand in a grandchild here. A `MayaProcess` starts a Maya
+    on a hidden desktop, so the stub is put in a job of its own the way `MayaProcess` does."""
     child = stub(GRANDCHILD, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     maya = object.__new__(process.MayaProcess)
     maya.desktop, maya.closed, maya._lock = None, False, threading.Lock()

@@ -326,7 +326,9 @@ def start(
         raise
     try:
         port = free_port()
-        maya = process.MayaProcess(exe, prepare(root, params, module, base, port, ttl), visible, next(NUMBERS))
+        maya = process.MayaProcess(
+            [str(exe), "-hideConsole"], prepare(root, params, module, base, port, ttl), visible, next(NUMBERS)
+        )
     except BaseException:  # Ctrl+C too: remove_stale keeps a directory without state.json for a day
         shutil.rmtree(root, ignore_errors=True)
         slot.release()
