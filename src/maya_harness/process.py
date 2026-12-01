@@ -1,4 +1,5 @@
-"""Maya on a hidden Windows desktop, in a job object that kills it when the job handle closes.
+"""Maya, or any command, on a hidden Windows desktop, in a job object that kills it when the job
+handle closes.
 
 * The hidden desktop keeps Maya's windows off screen: its splash screen takes the focus even
   from a minimized process, and the windows the code opens would cover the user's work.
@@ -14,16 +15,26 @@
   can escape the job.
 * Maya is created with `CREATE_NO_WINDOW`: a console Maya (`mayapy.exe`) gets a hidden console of
   its own instead of sharing the runner's, where Ctrl+C and closing the terminal would kill a
-  released session. Windows ignores the flag for a GUI application (`maya.exe`).
+  released session. Windows ignores the flag for a GUI application (`maya.exe`). With `output`
+  the process writes to the runner's handles instead, and shares the runner's console if there is
+  one: a process on a console of its own gets the handles of the runner's but cannot write to them.
+* `run_hidden` runs a command there and waits for it. A modal dialog on the hidden desktop hangs
+  the process for good, and a hung process spends no CPU: the watch tells it by that, not by the
+  clock, so a slow machine or a heavy command is not taken for a hung one. `RUN_LIMIT` is only a
+  ceiling for a process that keeps spending CPU without an end.
 * Windows only: the Win32 API is in `win32`.
 """
 
 from __future__ import annotations
 
 import ctypes
+import msvcrt
 import os
 import subprocess
+import sys
 import threading
+import time
+from collections.abc import Sequence
 from ctypes import wintypes
 from pathlib import Path
 
@@ -36,6 +47,12 @@ SPARE_FROM = 8  # logical CPUs; on fewer, Maya gets all of them
 DESKTOP_PREFIX = "maya_harness_"
 IMAGES = ("maya.exe", "mayapy.exe")  # the GUI Maya and the standalone one
 MAIN_TITLE = "Autodesk MAYA"  # in the title of Maya's main window: "untitled - Autodesk MAYA 2025.3.1: untitled"
+
+# Measured with Maya 2025 on the hidden desktop: a live check spends at least 0.76 s of CPU each
+# second, a `mayapy` on a modal dialog none, for as long as the dialog is open.
+IDLE_TIMEOUT = 30  # seconds without CPU: a process that long without it waits for nobody but a user
+MIN_CPU_STEP = 0.1  # seconds of CPU over IDLE_TIMEOUT that count as a move: some 3 ms a second
+RUN_LIMIT = 1800  # seconds: a ceiling for a process that never ends, though it keeps spending CPU
 
 
 def affinity_mask(cpus: int, spared: int = SPARED_CPUS) -> int:
@@ -59,11 +76,25 @@ class MayaProcess:
 
     `number` tells apart the Mayas one harness process starts: each has a desktop of its own,
     named `maya_harness_<pid>_<number>`. `handle` is the process handle of Maya, open until
-    `close` or `release`."""
+    `close` or `release`. With `output` the process writes to the stdout and stderr of the runner
+    and reads an empty input."""
 
-    def __init__(self, command: list[str], env: dict[str, str], visible: bool = False, number: int = 1) -> None:
+    def __init__(
+        self, command: list[str], env: dict[str, str], visible: bool = False, number: int = 1, *, output: bool = False
+    ) -> None:
+        self.desktop: object = None
+        self.job: object = None
+        try:
+            self._start(command, env, visible, number, output)
+        except BaseException:  # a command that does not start leaves no job and no desktop behind
+            if self.job:
+                win32.kernel32.CloseHandle(self.job)
+            if self.desktop:
+                win32.user32.CloseDesktop(self.desktop)
+            raise
+
+    def _start(self, command: list[str], env: dict[str, str], visible: bool, number: int, output: bool) -> None:
         startup = win32.STARTUPINFOW(cb=ctypes.sizeof(win32.STARTUPINFOW))
-        self.desktop = None
         if not visible:
             name = f"{DESKTOP_PREFIX}{os.getpid()}_{number}"
             self.desktop = win32.checked(win32.user32.CreateDesktopW(name, None, None, 0, win32.GENERIC_ALL, None))
@@ -79,21 +110,40 @@ class MayaProcess:
         block = environment_block(env)
         environment = ctypes.create_unicode_buffer(block, len(block))
         command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
-        flags = win32.CREATE_SUSPENDED | win32.CREATE_UNICODE_ENVIRONMENT | win32.CREATE_NO_WINDOW
-        win32.checked(
-            win32.kernel32.CreateProcessW(
-                None,
-                command_line,
-                None,
-                None,
-                False,
-                flags,
-                environment,
-                None,
-                ctypes.byref(startup),
-                ctypes.byref(process),
+        # Measured: a process with a console of its own writes to a console handle of the runner's
+        # with EBADF, and its output is lost. Ctrl+C in the shared console reaches it too, and the
+        # runner closes the job then anyway.
+        shared = output and win32.has_console()
+        flags = win32.CREATE_SUSPENDED | win32.CREATE_UNICODE_ENVIRONMENT | (0 if shared else win32.CREATE_NO_WINDOW)
+        empty = open(os.devnull, "rb") if output else None  # closed once the process has its copy
+        try:
+            if empty:
+                # With `CREATE_NO_WINDOW` the output reaches the runner only through handles passed in
+                # `STARTUPINFOW` and inherited both: either alone loses it (measured). Fds 1 and 2, not
+                # `sys.stdout`: a redirection of the fds (pytest's `capfd`) catches the output too.
+                sys.stdout.flush()
+                sys.stderr.flush()
+                startup.dwFlags = win32.STARTF_USESTDHANDLES
+                startup.hStdInput, startup.hStdOutput, startup.hStdError = (
+                    _inheritable(fd) for fd in (empty.fileno(), 1, 2)
+                )
+            win32.checked(
+                win32.kernel32.CreateProcessW(
+                    None,
+                    command_line,
+                    None,
+                    None,
+                    output,
+                    flags,
+                    environment,
+                    None,
+                    ctypes.byref(startup),
+                    ctypes.byref(process),
+                )
             )
-        )
+        finally:
+            if empty:
+                empty.close()
         self.handle, self.pid = process.hProcess, int(process.dwProcessId)
         self.created = win32.creation_time(self.handle)
         win32.checked(win32.kernel32.AssignProcessToJobObject(self.job, self.handle))
@@ -149,6 +199,47 @@ class MayaProcess:
         win32.kernel32.CloseHandle(self.handle)
         if self.desktop:
             win32.user32.CloseDesktop(self.desktop)
+
+
+def _inheritable(fd: int) -> int:
+    handle = msvcrt.get_osfhandle(fd)
+    os.set_handle_inheritable(handle, True)
+    return handle
+
+
+class Stalled(Exception):
+    """The process of `argv` spent no CPU for `seconds`; `windows` are the titles of the windows of
+    that process, not of those it started."""
+
+    def __init__(self, argv: Sequence[str], seconds: float, windows: list[str]) -> None:
+        super().__init__(f"{subprocess.list2cmdline(argv)}: no CPU for {seconds} s, windows: {windows}")
+        self.argv, self.seconds, self.windows = list(argv), seconds, windows
+
+
+def run_hidden(argv: Sequence[str], visible: bool = False) -> int:
+    """Runs `argv` on a hidden desktop of its own, or on the user's with `visible`, and returns its
+    exit code. It writes to the stdout and stderr of the runner.
+
+    Raises `Stalled` once the job has spent no CPU for `IDLE_TIMEOUT` (a modal dialog, most
+    likely) and `subprocess.TimeoutExpired` after `RUN_LIMIT`; the process is killed then, and on
+    any error or Ctrl+C here. The CPU is the job's, not the process's: what the process starts
+    counts as a move too."""
+    command = list(argv)
+    maya = MayaProcess(command, dict(os.environ), visible, 0, output=True)
+    try:
+        started = moved = time.monotonic()
+        spent = win32.job_cpu_time(maya.job)
+        while not maya.wait(1):
+            now, cpu = time.monotonic(), win32.job_cpu_time(maya.job)
+            if cpu - spent >= MIN_CPU_STEP * 10_000_000:
+                spent, moved = cpu, now
+            if now - moved >= IDLE_TIMEOUT:
+                raise Stalled(command, IDLE_TIMEOUT, maya.window_titles())  # before `close` takes the desktop
+            if now - started >= RUN_LIMIT:
+                raise subprocess.TimeoutExpired(command, RUN_LIMIT)
+        return win32.exit_code(maya.handle)
+    finally:
+        maya.close()
 
 
 def window_titles(pid: int, desktop: object = None) -> list[str]:
