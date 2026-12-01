@@ -35,6 +35,8 @@ OPEN_ALWAYS = 4
 FILE_ATTRIBUTE_NORMAL = 0x80
 ERROR_SHARING_VIOLATION = 32
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+STD_OUTPUT_HANDLE = -11 & 0xFFFFFFFF  # (DWORD)-11
+STD_ERROR_HANDLE = -12 & 0xFFFFFFFF
 
 
 class STARTUPINFOW(ctypes.Structure):
@@ -154,6 +156,8 @@ kernel32.QueryFullProcessImageNameW.argtypes = [
 ]
 kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+kernel32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+kernel32.SetStdHandle.restype = wintypes.BOOL
 kernel32.DuplicateHandle.argtypes = [
     wintypes.HANDLE,
     wintypes.HANDLE,

@@ -32,6 +32,15 @@
   directory ignores it and writes its own.
 * Every Maya holds a slot of this machine (`slots`): `start` takes one first, waiting for it
   while all are taken, and hands it to Maya; it comes free when Maya dies.
+* A standalone Maya (`backend="mayapy"`) is `mayapy.exe -c STANDALONE`: `inmaya.standalone`
+  starts Maya and serves dcc-mcp headless, the same transport, marker and calls as the GUI one.
+  It has no `userSetup.py` (mayapy runs the one of `MAYA_APP_DIR` too, and that one loads the
+  dcc-mcp plugin of the GUI) and gets `win32` in `pylib/` as well. `TEMP` and `TMP` are in the
+  session directory: a crash dump and a `[Recovered]` scene do not land in the user's temp. Its
+  output goes to `inmaya.LOG`, `maya_harness/logs/<session>.log` under the temp directory,
+  outside the session directory: the log of a Maya that died outlives `close`. The dcc-mcp
+  `.mod` is there too: it puts `dcc_mcp_maya` on `PYTHONPATH`. It ends only by
+  `TerminateProcess`, its own after the idle timer or the harness's (`inmaya.standalone`).
 * As a library: `start` makes the directory and starts Maya, `Session.wait` waits for its
   server. `start` does not wait: a worker of a pool that finds nothing left to run once its Maya
   has started closes it without waiting for the server. `Session.close` kills Maya and removes
@@ -64,6 +73,8 @@ STARTUP_POLL = 0.25  # seconds between the looks at a starting Maya
 BOOTSTRAP_LOG = "dcc_mcp_bootstrap.jsonl"  # in the work directory: what dcc-mcp did while it loaded
 DROPPED = ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "VIRTUAL_ENV")
 
+Backend = slots.Backend
+
 # The session's `userSetup.py`: `inmaya.startup`, its traceback in `inmaya.STARTUP` on an error.
 USER_SETUP = """import os, traceback
 from pathlib import Path
@@ -74,6 +85,20 @@ try:
     inmaya.startup()
 except BaseException:
     (Path(os.environ["MAYA_HARNESS_WORK"]) / "startup.txt").write_text(traceback.format_exc(), encoding="utf-8")
+    raise
+"""
+
+# What a standalone Maya runs (`mayapy -c`): `inmaya.standalone`, its traceback in `inmaya.STARTUP`
+# on an error. No double quotes: the code goes on the command line.
+STANDALONE = """import os, traceback
+from pathlib import Path
+
+try:
+    from maya_harness import inmaya
+
+    inmaya.standalone()
+except BaseException:
+    (Path(os.environ['MAYA_HARNESS_WORK']) / 'startup.txt').write_text(traceback.format_exc(), encoding='utf-8')
     raise
 """
 
@@ -103,6 +128,8 @@ class Session:
     params: SessionParams
     ttl: int = 0
     released: bool = False
+    backend: Backend = "gui"
+    log: Path | None = None  # the output of a standalone Maya; a GUI one has none
 
     @property
     def work(self) -> Path:
@@ -120,7 +147,7 @@ class Session:
             call.connect(self.url, timeout, work=self.work, pid=self.pid, desktop=self.maya.desktop)
         except (transport.TransportError, TimeoutError, OSError) as error:
             titles = self.maya.window_titles() if self.maya.running() else []
-            logs = [str(log) for log in transport.server_logs(self.pid)]
+            logs = [str(log) for log in transport.server_logs(self.pid)] + ([str(self.log)] if self.log else [])
             raise StartError(
                 f"Maya {self.pid} did not start: {error}; its windows {titles}; its logs {logs}"
             ) from error
@@ -139,7 +166,8 @@ class Session:
             if not self.maya.running():
                 raise transport.TransportError("Maya exited before its dcc-mcp server started.")
             time.sleep(STARTUP_POLL)
-        startup = status.read_text(encoding="utf-8") if status.is_file() else "userSetup.py did not run"
+        missing = "userSetup.py did not run" if self.backend == "gui" else "inmaya.standalone did not run"
+        startup = status.read_text(encoding="utf-8") if status.is_file() else missing
         bootstrap = self.work / BOOTSTRAP_LOG
         if bootstrap.is_file():
             startup += f"; dcc-mcp bootstrap:\n{bootstrap.read_text(encoding='utf-8')}"
@@ -170,6 +198,7 @@ class Session:
             time.time(),
             self.ttl,
             self.maya.created,
+            self.backend,
         )
         registry.write_state(self.root, state)
         self.maya.release()
@@ -189,6 +218,15 @@ def maya_exe(environ: Mapping[str, str]) -> Path:
     if environ.get("MAYA_LOCATION"):
         return Path(environ["MAYA_LOCATION"]) / "bin" / "maya.exe"
     return DEFAULT_MAYA / "bin" / "maya.exe"
+
+
+def mayapy_exe(environ: Mapping[str, str]) -> Path:
+    """`MAYAPY_EXE`, else `mayapy.exe` under `MAYA_LOCATION`, else under the default Maya 2025."""
+    if environ.get("MAYAPY_EXE"):
+        return Path(environ["MAYAPY_EXE"])
+    if environ.get("MAYA_LOCATION"):
+        return Path(environ["MAYA_LOCATION"]) / "bin" / "mayapy.exe"
+    return DEFAULT_MAYA / "bin" / "mayapy.exe"
 
 
 def module_file(environ: Mapping[str, str], home: Path | None = None) -> Path:
@@ -226,14 +264,21 @@ def free_port() -> int:
         return int(probe.getsockname()[1])
 
 
-def make_session_dir(project: str, temp: Path) -> Path:
-    sessions = temp / registry.SESSIONS
+def make_session_dir(project: str, temp: Path, backend: Backend = "gui") -> Path:
+    sessions = temp / (registry.SESSIONS if backend == "gui" else registry.MAYAPY_SESSIONS)
     sessions.mkdir(parents=True, exist_ok=True)
     registry.remove_stale(temp)
     return Path(tempfile.mkdtemp(prefix=f"{registry.PREFIX}{project}_{os.getpid()}_", dir=sessions))
 
 
-def environment(base: Mapping[str, str], root: Path, params: SessionParams, port: int, ttl: int = 0) -> dict[str, str]:
+def log_file(root: Path) -> Path:
+    """The log of the standalone Maya of the session in `root`: next to the directories of the sessions."""
+    return root.parent.parent / "logs" / f"{root.name}.log"
+
+
+def environment(
+    base: Mapping[str, str], root: Path, params: SessionParams, port: int, ttl: int = 0, backend: Backend = "gui"
+) -> dict[str, str]:
     """The environment of the session's Maya: see the module docstring. `ttl` is in minutes, 0 for none."""
     env = {
         name: value
@@ -264,16 +309,29 @@ def environment(base: Mapping[str, str], root: Path, params: SessionParams, port
     env["PYTHONPATH"] = os.pathsep.join(str(path) for path in (*params.sys_path, root / "pylib"))
     if params.plug_in_path:
         env["MAYA_PLUG_IN_PATH"] = os.pathsep.join(str(path) for path in params.plug_in_path)
+    if backend == "mayapy":
+        env.update(TEMP=str(root / "temp"), TMP=str(root / "temp"), **{inmaya.LOG: str(log_file(root))})
     return env
 
 
 def prepare(
-    root: Path, params: SessionParams, module: Path, base: Mapping[str, str], port: int, ttl: int = 0
+    root: Path,
+    params: SessionParams,
+    module: Path,
+    base: Mapping[str, str],
+    port: int,
+    ttl: int = 0,
+    backend: Backend = "gui",
 ) -> dict[str, str]:
     """Fills `root` with the session's settings; returns the environment its Maya starts with."""
-    scripts = root / "app" / "2025" / "scripts"
-    scripts.mkdir(parents=True)
-    (scripts / "userSetup.py").write_text(USER_SETUP, encoding="utf-8")
+    if backend == "gui":
+        scripts = root / "app" / "2025" / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "userSetup.py").write_text(USER_SETUP, encoding="utf-8")
+    else:
+        (root / "app").mkdir(parents=True)
+        (root / "temp").mkdir()
+        log_file(root).parent.mkdir(parents=True, exist_ok=True)
     modules = root / "modules"
     modules.mkdir()
     shutil.copy(module, modules / module.name)  # its paths are absolute
@@ -282,9 +340,10 @@ def prepare(
     package = Path(__file__).resolve().parent
     copy = root / "pylib" / package.name
     copy.mkdir(parents=True)
-    for name in ("__init__.py", "inmaya.py"):  # all that Maya imports of the package
+    names = ("__init__.py", "inmaya.py") + (("win32.py",) if backend == "mayapy" else ())
+    for name in names:  # all that Maya imports of the package
         shutil.copy(package / name, copy / name)
-    return environment(base, root, params, port, ttl)
+    return environment(base, root, params, port, ttl, backend)
 
 
 def start(
@@ -297,6 +356,7 @@ def start(
     temp: Path | None = None,
     slot_wait: float | None = None,
     slot_unneeded: Callable[[], bool] | None = None,
+    backend: Backend = "gui",
 ) -> Session:
     """Takes a slot of this machine (`slots`), then starts a Maya of `params` in a new session
     directory under `temp` (the system temp by default); does not wait for its server,
@@ -307,33 +367,35 @@ def start(
     `command` is what the slot shows its Maya started for: `start` for one `release` will leave
     running. `ttl` is in idle minutes, 0 for none. `slot_wait` is how many seconds to wait for a free slot, None for no
     limit; StartError when none came free. `slot_unneeded`, asked while it waits, ends the wait
-    with StartError once it is True."""
+    with StartError once it is True. `backend` is the GUI Maya or the standalone one (see the
+    module docstring); it takes a slot of its own range (`slots`)."""
     base = os.environ if env is None else env
-    exe = maya_exe(base)
+    exe = maya_exe(base) if backend == "gui" else mayapy_exe(base)
     if not exe.is_file():
-        raise StartError(f"no Maya at {exe}; set MAYAPY_EXE or MAYA_LOCATION")
+        raise StartError(f"no {'Maya' if backend == 'gui' else 'mayapy'} at {exe}; set MAYAPY_EXE or MAYA_LOCATION")
     module = module_file(base)
     if not module.is_file():
         raise StartError(f"no dcc-mcp-maya module at {module}; set {MODULE_VARIABLE} to its .mod file")
     try:
-        slot = slots.take(slot_wait, unneeded=slot_unneeded)
+        slot = slots.take(slot_wait, unneeded=slot_unneeded, backend=backend)
     except slots.NoSlot as error:
         raise StartError(str(error)) from error
     try:
-        root = make_session_dir(params.project, temp or Path(tempfile.gettempdir()))
+        root = make_session_dir(params.project, temp or Path(tempfile.gettempdir()), backend)
     except BaseException:
         slot.release()
         raise
     try:
         port = free_port()
-        maya = process.MayaProcess(
-            [str(exe), "-hideConsole"], prepare(root, params, module, base, port, ttl), visible, next(NUMBERS)
-        )
+        argv = [str(exe), "-hideConsole"] if backend == "gui" else [str(exe), "-c", STANDALONE]
+        environ = prepare(root, params, module, base, port, ttl, backend)
+        maya = process.MayaProcess(argv, environ, visible, next(NUMBERS))
     except BaseException:  # Ctrl+C too: remove_stale keeps a directory without state.json for a day
         shutil.rmtree(root, ignore_errors=True)
         slot.release()
         raise
-    started = Session(root, maya, f"http://127.0.0.1:{port}/mcp", params, ttl)
+    log = log_file(root) if backend == "mayapy" else None
+    started = Session(root, maya, f"http://127.0.0.1:{port}/mcp", params, ttl, backend=backend, log=log)
     try:
         slot.give(maya.handle)  # here: on an error, the except below kills Maya
         holder = slots.Holder(

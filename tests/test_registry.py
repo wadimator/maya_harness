@@ -158,3 +158,46 @@ def test_describe_tells_a_running_call_from_idleness(tmp_path: Path, monkeypatch
     row = registry.describe(item, time.time())
     assert (row["busy"], row["ttl"], row["windows"]) == (None, 5, ["untitled - Autodesk MAYA"])
     assert 599 <= row["idle"] <= 601 and 599 <= row["age"] <= 601
+
+
+def standalone_dir(temp: Path, maya_pid: int) -> Path:
+    """A session of a standalone Maya with its `state.json`."""
+    root = temp / registry.MAYAPY_SESSIONS / f"{registry.PREFIX}{PROJECT}_{DEAD}_{maya_pid}"
+    root.mkdir(parents=True)
+    registry.write_state(root, State(PROJECT, "C:/x", maya_pid, "http://127.0.0.1:2/mcp", NOW, 60, 1, "mayapy"))
+    return root
+
+
+def test_an_older_version_does_not_see_a_standalone_session(tmp_path: Path) -> None:
+    """The cleanup of an older version takes a live mayapy for a dead Maya: its glob must not see it."""
+    from maya_harness import session
+
+    root = session.make_session_dir(PROJECT, tmp_path, "mayapy")
+    assert list((tmp_path / registry.SESSIONS).glob(f"{registry.PREFIX}*")) == []
+    assert root.parent == tmp_path / registry.MAYAPY_SESSIONS
+
+
+def test_running_and_remove_stale_cover_both_backends(tmp_path: Path) -> None:
+    gui = make_dir(tmp_path, ALIVE)
+    live, dead = standalone_dir(tmp_path, OTHER_ALIVE), standalone_dir(tmp_path, DEAD)
+    assert remove(tmp_path) == [dead]
+    assert gui.is_dir() and live.is_dir() and not dead.exists()
+    found = registry.running(tmp_path, maya=maya)
+    assert sorted(item.root for item in found) == sorted([gui, live])
+    assert {item.state.backend for item in found} == {"gui", "mayapy"}
+
+
+def test_state_without_a_backend_is_of_the_gui(tmp_path: Path) -> None:
+    """`state.json` of the versions before has no `backend`."""
+    registry.write_state(tmp_path, State(PROJECT, "C:/x", 2, "http://127.0.0.1:1/mcp", NOW, 60, 7))
+    data = json.loads((tmp_path / registry.STATE_FILE).read_text(encoding="utf-8"))
+    del data["backend"]
+    (tmp_path / registry.STATE_FILE).write_text(json.dumps(data), encoding="utf-8")
+    state = registry.read_state(tmp_path)
+    assert state is not None and state.backend == "gui"
+
+
+def test_describe_tells_the_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    item = Record(tmp_path, State(PROJECT, str(tmp_path), 10, "u", time.time(), 5, 1, "mayapy"))
+    monkeypatch.setattr(process, "window_titles", lambda pid: [])
+    assert registry.describe(item, time.time())["backend"] == "mayapy"
